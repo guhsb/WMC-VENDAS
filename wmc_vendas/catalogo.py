@@ -34,15 +34,36 @@ def _consultar(sql):
         sys.path.insert(0, os.path.join(os.path.dirname(BASE), 'auditoria-fiscal'))
         from config import carregar_env
         env = carregar_env()
-    con = firebirdsql.connect(
-        host=env['FB_HOST'], port=int(env['FB_PORT']), database=env['FB_DATABASE'],
-        user=env['FB_USER'], password=env['FB_PASSWORD'], charset='ISO8859_1',
-        isolation_level=firebirdsql.ISOLATION_LEVEL_READ_COMMITED_RO)
-    cur = con.cursor()
-    cur.execute(sql)
-    cols = [d[0].strip() for d in cur.description]
+    import time
+    for tentativa in range(1, 4):          # conexão longa pelo túnel pode cair: tenta de novo
+        try:
+            con = firebirdsql.connect(
+                host=env['FB_HOST'], port=int(env['FB_PORT']), database=env['FB_DATABASE'],
+                user=env['FB_USER'], password=env['FB_PASSWORD'], charset='ISO8859_1',
+                isolation_level=firebirdsql.ISOLATION_LEVEL_READ_COMMITED_RO)
+            try:
+                cur = con.cursor()
+                cur.execute(sql)
+                cols = [d[0].strip() for d in cur.description]
+                linhas = []
+                while True:
+                    bloco = cur.fetchmany(2000)
+                    if not bloco:
+                        break
+                    linhas.extend(bloco)
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            break
+        except (firebirdsql.OperationalError, OSError) as e:
+            if tentativa == 3:
+                raise
+            print(f'banco: conexão caiu ({e}); tentando de novo ({tentativa + 1}/3)')
+            time.sleep(10 * tentativa)
     out = []
-    for row in cur.fetchall():
+    for row in linhas:
         d = {}
         for k, v in zip(cols, row):
             if isinstance(v, (bytes, bytearray)):
