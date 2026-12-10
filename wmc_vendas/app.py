@@ -219,7 +219,7 @@ class Janela(QtWidgets.QMainWindow):
         if not num:
             return
         orc = orc_mod.ler(num)
-        cam = espelho_mod.gerar(orc, self.cat)
+        cam = espelho_mod.gerar(orc, self.cat, regras=self.regras)
         webbrowser.open('file:///' + os.path.abspath(cam).replace(os.sep, '/'))
 
     def _faixa(self):
@@ -1114,7 +1114,7 @@ class TelaOrcamentos(QtWidgets.QMainWindow):
     def _espelho(self):
         o = self._sel()
         if o:
-            cam = espelho_mod.gerar(o, self.cat)
+            cam = espelho_mod.gerar(o, self.cat, regras=getattr(self.menu, 'regras', None))
             webbrowser.open('file:///' + os.path.abspath(cam).replace(os.sep, '/'))
 
     def _excluir(self):
