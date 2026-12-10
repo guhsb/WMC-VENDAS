@@ -34,6 +34,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARINHO, ROSA, VERDE, LARANJA = '#0F1B3D', '#E0457F', '#0E9F6E', '#D97706'
 AMARELO, AMARELO_BORDA = '#FFF6E0', '#E3B341'
 LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'recursos', 'logo.png')
+ICONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'recursos', 'icone.ico')
 
 QSS = f"""
 * {{ font-family:'Segoe UI','Roboto',sans-serif; font-size:13px; color:{MARINHO}; }}
@@ -1761,7 +1762,7 @@ def main():
     if atualizador.aplicar_pendente():      # versão nova já baixada: trocou o .exe e reabriu
         return
     app = QtWidgets.QApplication(sys.argv)
-    app.setWindowIcon(QtGui.QIcon(LOGO) if os.path.exists(LOGO) else QtGui.QIcon())
+    app.setWindowIcon(QtGui.QIcon(ICONE) if os.path.exists(ICONE) else QtGui.QIcon())
     # botões das caixas em português (Sim/Não/Cancelar) e visual claro mesmo com Windows escuro
     tr = QtCore.QTranslator(app)
     if tr.load('qtbase_pt_BR', QtCore.QLibraryInfo.path(QtCore.QLibraryInfo.TranslationsPath)):
