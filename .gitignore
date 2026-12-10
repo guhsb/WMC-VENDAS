@@ -14,3 +14,7 @@ dist/
 
 # segredos gerados na montagem do .exe (chave e token)
 wmc_vendas/_segredos.py
+
+# instalador (o .exe leva o token: NUNCA no repositório público)
+instalar/
+*.exe

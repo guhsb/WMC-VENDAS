@@ -10,7 +10,7 @@ if not exist "%DESTINO%\.git" (
 )
 echo Copiando o programa para %DESTINO% ...
 echo (dados, senhas/acessos, testes e docs NAO vao para o GitHub)
-robocopy "%~dp0." "%DESTINO%" /MIR /XD .git dist build __pycache__ dados testes docs acessos /XF controle.json *.pyc *.log /NFL /NDL /NJH /NJS /NP
+robocopy "%~dp0." "%DESTINO%" /MIR /XD .git dist build __pycache__ dados testes docs acessos instalar /XF controle.json *.pyc *.log /NFL /NDL /NJH /NJS /NP
 if errorlevel 8 (
   echo Deu erro ao copiar. Tire um print e mande para o Claude.
   pause
