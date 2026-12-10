@@ -134,7 +134,8 @@ def gerar(orc, cat, caminho=None, validade_dias=15):
 </div></body></html>"""
 
     if caminho is None:
-        pasta = os.path.join(os.path.dirname(_AQUI), 'dados', 'orcamentos', 'espelhos')
+        from .locais import ORCAMENTOS
+        pasta = os.path.join(ORCAMENTOS, 'espelhos')
         os.makedirs(pasta, exist_ok=True)
         caminho = os.path.join(pasta, f"{orc.get('numero', 'orcamento')}.html")
     with open(caminho, 'w', encoding='utf-8') as f:

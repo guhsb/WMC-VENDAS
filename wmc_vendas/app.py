@@ -20,6 +20,8 @@ from .catalogo import Catalogo
 from .colunas import EMPRESAS, EMPRESAS_AUTO, FRETE, MATRIZ, TIPOS
 from .montar import Montador
 from . import controle
+from . import locais
+from . import nuvem
 from . import espelho as espelho_mod
 from . import orcamentos as orc_mod
 from .planilha import ler as ler_excel
@@ -123,7 +125,7 @@ class Janela(QtWidgets.QMainWindow):
         self.cat = catalogo or Catalogo()
         self.regras = regras or Regras()
         self.perfil = perfil
-        self.montador = Montador(self.cat, self.regras)
+        self.montador = Montador(self.cat, self.regras)   # liga o fiscal nas regras
         self.modo = modo  # 'pedido' ou 'orcamento'
         self.itens = []
         titulo = 'Orçamento' if modo == 'orcamento' else 'Pedidos'
@@ -131,6 +133,7 @@ class Janela(QtWidgets.QMainWindow):
         self.resize(1040, 760)
         self.setStyleSheet(QSS)
         self._montar()
+        self._atalhos()
         if vendedor_padrao is not None:
             idx = self.cb_vendedor.findData(int(vendedor_padrao))
             if idx >= 0:
@@ -170,6 +173,21 @@ class Janela(QtWidgets.QMainWindow):
             b_conf.clicked.connect(self._conferir_atual)
             h.addWidget(b_conf)
         return w
+
+    def _atalhos(self):
+        """F2 produto · F3 cliente · Ctrl+Enter conferir (pedido) ou salvar (orçamento) · Esc nada."""
+        def foco(ed):
+            ed.setFocus(); ed.selectAll()
+        QtGui.QShortcut(QtGui.QKeySequence('F2'), self, activated=lambda: foco(self.ed_prod))
+        QtGui.QShortcut(QtGui.QKeySequence('F3'), self, activated=lambda: foco(self.ed_cliente))
+        acao = self._salvar_orcamento if self.modo == 'orcamento' else self._conferir_atual
+        for k in ('Ctrl+Return', 'Ctrl+Enter'):
+            QtGui.QShortcut(QtGui.QKeySequence(k), self, activated=acao)
+        dica = QtWidgets.QLabel('Atalhos: F3 cliente · F2 produto · Enter adiciona o item · Ctrl+Enter '
+                                + ('salva o orçamento' if self.modo == 'orcamento' else 'confere o pedido'))
+        dica.setStyleSheet('color:#a3adbf;font-size:11px;padding:2px 8px')
+        self.statusBar().addPermanentWidget(dica)
+        self.statusBar().setStyleSheet('background:transparent')
 
     # --------------------------------------------------------------- orçamento
     def _total_atual(self):
@@ -253,6 +271,7 @@ class Janela(QtWidgets.QMainWindow):
         self.sp_desc.valueChanged.connect(self._reavaliar)
 
         self.ed_oc = QtWidgets.QLineEdit(); self.ed_oc.setPlaceholderText('Nº da ordem de compra do cliente')
+        self.ed_oc.setToolTip('Obrigatório para clientes marcados "exige OC" no cadastro.')
         self.ed_obs = QtWidgets.QLineEdit(); self.ed_obs.setPlaceholderText('Observação (sai no espelho do orçamento)')
 
         g.addWidget(self._campo('Condição de pagamento', self.cb_cpagto), 0, 0, 1, 2)
@@ -412,6 +431,10 @@ class Janela(QtWidgets.QMainWindow):
         cli = self.cat.cliente(self._codigo(self.ed_cliente.text()))
         return (cli or {}).get('UF') or ''
 
+    def _contribuinte(self):
+        cli = self.cat.cliente(self._codigo(self.ed_cliente.text())) or {}
+        return str(cli.get('CONTRIBUINTE') or 'T').upper() != 'F'
+
     # --------------------------------------------------------------- eventos
     def _cliente_mudou(self):
         cod = self._codigo(self.ed_cliente.text())
@@ -479,8 +502,9 @@ class Janela(QtWidgets.QMainWindow):
         if not prod:
             self.previa.setVisible(False)
             return
-        dec = self.regras.empresa(self.uf_cliente, ncm=prod.get('COD_NCM'),
-                                  codgrupo=prod.get('CODGRUPO'), codfamilia=prod.get('CODFAMILIA'))
+        dec = self.regras.empresa(self.uf_cliente, ncm=prod.get('COD_NCM'), codgrupo=prod.get('CODGRUPO'),
+                                  codfamilia=prod.get('CODFAMILIA'), codclasse=prod.get('CODCLASSFISCAL'),
+                                  contribuinte=self._contribuinte())
         est = _f(prod.get('ESTOQUEATUAL')) or 0
         preco, origem, _ = self._preco_auto(cod, prod)
         preco_str = (f"<b>{real(preco)}</b> <span style='color:#7b879e'>({origem})</span>" if preco
@@ -488,7 +512,8 @@ class Janela(QtWidgets.QMainWindow):
         self.previa.setText(
             f"<b>{prod.get('PRODUTO')}</b> &nbsp; · &nbsp; {dec['categoria']}<br>"
             f"Preço: {preco_str} &nbsp;·&nbsp; estoque {est:.0f} &nbsp;·&nbsp; "
-            f"<b>empresa certa: {EMPRESAS.get(dec['empresa'], dec['empresa'])}</b>")
+            + (f"<b>empresa certa: {EMPRESAS.get(dec['empresa'], dec['empresa'])}</b>" if dec['empresa'] is not None
+               else f"<b style='color:#b91c1c'>⛔ {dec.get('motivo')}</b>"))
         self.previa.setVisible(True)
 
     def _add_item(self):
@@ -671,9 +696,14 @@ class Janela(QtWidgets.QMainWindow):
         avisos = []
         por_empresa = {}
         for i, it in enumerate(self.itens):
-            dec = self.regras.empresa(uf, ncm=it['ncm'], codgrupo=it['grupo'], codfamilia=it['familia'])
+            dec = self.regras.empresa(uf, ncm=it['ncm'], codgrupo=it['grupo'], codfamilia=it['familia'],
+                                      codclasse=(self.cat.produto(it['cod']) or {}).get('CODCLASSFISCAL'),
+                                      contribuinte=self._contribuinte())
             sug = dec['empresa']; it['categoria'] = dec['categoria']
-            if empresa_topo is None:
+            if sug is None:
+                destino = None; divergente = True
+                texto = f"⛔ {dec.get('motivo')}"
+            elif empresa_topo is None:
                 # empresa vazia: programa decide; mostra a empresa certa de cada item (sem alerta)
                 destino = sug; divergente = False
                 texto = f"➜ {EMPRESAS.get(sug, sug)}"
@@ -772,6 +802,7 @@ class DialogConferencia(QtWidgets.QDialog):
         ok = [p for p in pedidos if not p['erros']]
         com_erro = [p for p in pedidos if p['erros']]
         total = sum(p['total'] for p in ok)
+        st_geral = sum((p.get('st') or 0) + (p.get('fcp') or 0) for p in ok)
         por_emp = {}
         for p in ok:
             d = por_emp.setdefault(p['empresa_nome'], {'n': 0, 't': 0})
@@ -781,8 +812,14 @@ class DialogConferencia(QtWidgets.QDialog):
         tl = QtWidgets.QVBoxLayout(topo); tl.setContentsMargins(16, 12, 16, 14)
         cab = QtWidgets.QLabel(f"<b style='font-size:17px'>{len(pedidos)} pedido(s)</b> &nbsp; "
                                f"· &nbsp; {len(ok)} ok &nbsp; · &nbsp; {len(com_erro)} com erro "
-                               f"&nbsp; · &nbsp; total <b>{real(total)}</b>")
+                               f"&nbsp; · &nbsp; produtos <b>{real(total)}</b>"
+                               + (f" &nbsp; · &nbsp; ICMS-ST + FCP ≈ <b>{real(st_geral)}</b>" if st_geral else ''))
+        if st_geral:
+            nota = QtWidgets.QLabel('ICMS-ST e FCP-ST estimados pelas regras do ERP. Frete destacado na nota pode mudar um pouco.')
+            nota.setStyleSheet('color:#7b879e;font-size:11px')
         tl.addWidget(cab)
+        if st_geral:
+            tl.addWidget(nota)
         chips = QtWidgets.QHBoxLayout(); chips.setSpacing(8)
         for nome, d in sorted(por_emp.items()):
             chips.addWidget(chip(f"{nome} · {d['n']} · {real(d['t'])}", 'rgba(14,159,110,.12)', '#067a54'))
@@ -873,7 +910,13 @@ class DialogConferencia(QtWidgets.QDialog):
             f"Cliente <b>{p['cliente']}</b> {p['cliente_nome']} "
             f"<span style='background:#e8edf5;border-radius:5px;padding:1px 6px'>{p['uf'] or '?'}</span> "
             f"· Vendedor <b>{p['vendedor']}</b>"))
-        emp = QtWidgets.QLabel(f"➜ <b>{p['empresa_nome']}</b> &nbsp;·&nbsp; total <b>{real(p['total'])}</b>")
+        imp = ''
+        if p.get('st') or p.get('fcp'):
+            imp = (f" &nbsp;·&nbsp; ICMS-ST <b>{real(p['st'])}</b> &nbsp;·&nbsp; FCP-ST <b>{real(p['fcp'])}</b>"
+                   f" &nbsp;·&nbsp; <span style='color:{ROSA}'>total da nota ≈ <b>{real(p['total_nota'])}</b></span>")
+        des = f" &nbsp;·&nbsp; com desconto {real(p['liquido'])}" if p.get('desconto') else ''
+        emp = QtWidgets.QLabel(f"➜ <b>{p['empresa_nome']}</b> &nbsp;·&nbsp; produtos <b>{real(p['total'])}</b>{des}{imp}")
+        emp.setWordWrap(True)
         emp.setStyleSheet('background:#f6f8fc;border:1px solid #e1e7ef;border-radius:8px;padding:6px 10px')
         c.addWidget(emp)
         # um rótulo por item (um rótulo grande com quebra de linha calculava a altura errada
@@ -881,7 +924,11 @@ class DialogConferencia(QtWidgets.QDialog):
         for it in p['itens']:
             txt = (f"• <b>{it['produto_cod']}</b> &nbsp;{str(it.get('descricao',''))[:45]} &nbsp;—&nbsp; "
                    f"{fmt_qtde(it['qtde'])} × {real(it['preco'])} = <b>{real(it['qtde']*it['preco'])}</b>"
-                   f" &nbsp;<span style='color:#7b879e'>[{it.get('categoria','')}]</span>")
+                   f" &nbsp;<span style='color:#7b879e'>[{it.get('categoria','')}]</span>"
+                   + (f" &nbsp;<span style='color:#9a3412'>ST {real(it['st'])}"
+                      + (f" + FCP {real(it['fcp'])}" if it.get('fcp') else '')
+                      + f" <span style='color:#a3adbf'>(MVA {it['mva']:g}% · {it['aliq_st']:g}%)</span></span>"
+                      if it.get('st') or it.get('fcp') else ''))
             lb = QtWidgets.QLabel(txt); lb.setStyleSheet('font-size:12.5px')
             c.addWidget(lb)
             if it.get('aviso'):
@@ -1159,7 +1206,7 @@ class DialogTrocarSenha(QtWidgets.QDialog):
         t = QtWidgets.QLabel('🔑 Trocar minha senha'); t.setStyleSheet(f'color:{MARINHO};font-size:16px;font-weight:800')
         v.addWidget(t)
         if convite:
-            c = QtWidgets.QLabel('Você ainda está com a senha padrão. Para ninguém entrar no seu nome, troque agora.')
+            c = QtWidgets.QLabel('Você está com a senha que o administrador passou. Para ninguém entrar no seu nome, troque agora.')
             c.setWordWrap(True); c.setStyleSheet('color:#8a6400;background:#FFF6E0;border:1px solid #E3B341;'
                                                  'border-radius:8px;padding:6px 9px')
             v.addWidget(c)
@@ -1185,6 +1232,256 @@ class DialogTrocarSenha(QtWidgets.QDialog):
         self.accept()
 
 
+NIVEL_TXT = {'dono': '👑 Dono', 'admin': '🛡 Administrador', 'vendedor': 'Vendedor'}
+
+
+class DialogSenhaNova(QtWidgets.QDialog):
+    """Administrador/dono define a senha de outra pessoa (ela troca no próximo acesso)."""
+    def __init__(self, titulo, explicacao, pai=None):
+        super().__init__(pai)
+        self.setWindowTitle(titulo); self.setStyleSheet(QSS); self.setMinimumWidth(380)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(22, 20, 22, 20); v.setSpacing(10)
+        t = QtWidgets.QLabel(titulo); t.setStyleSheet(f'color:{MARINHO};font-size:16px;font-weight:800'); v.addWidget(t)
+        e = QtWidgets.QLabel(explicacao); e.setWordWrap(True); e.setStyleSheet('color:#5b6880'); v.addWidget(e)
+        self.ed1, self.ed2 = QtWidgets.QLineEdit(), QtWidgets.QLineEdit()
+        for ed, ph in ((self.ed1, 'Senha (mínimo 6 caracteres)'), (self.ed2, 'Repita a senha')):
+            ed.setPlaceholderText(ph); ed.setEchoMode(QtWidgets.QLineEdit.Password); v.addWidget(ed)
+        self.erro = QtWidgets.QLabel(''); self.erro.setStyleSheet('color:#b91c1c;font-size:12px'); v.addWidget(self.erro)
+        rod = QtWidgets.QHBoxLayout(); rod.addStretch()
+        b0 = QtWidgets.QPushButton('Cancelar'); b0.setObjectName('sec'); b0.clicked.connect(self.reject)
+        b1 = QtWidgets.QPushButton('Salvar'); b1.clicked.connect(self._ok)
+        rod.addWidget(b0); rod.addWidget(b1); v.addLayout(rod)
+        self.ed2.returnPressed.connect(self._ok)
+        self.senha = None
+
+    def _ok(self):
+        if len(self.ed1.text().strip()) < 6:
+            self.erro.setText('A senha precisa ter pelo menos 6 caracteres.'); return
+        if self.ed1.text() != self.ed2.text():
+            self.erro.setText('As duas senhas não são iguais.'); return
+        self.senha = self.ed1.text().strip(); self.accept()
+
+
+class DialogUsuario(QtWidgets.QDialog):
+    """Criar/alterar um usuário: nome, nível e vendedores (lista com busca)."""
+    def __init__(self, acessos, ator, cat, usuario=None, pai=None):
+        super().__init__(pai)
+        self.acessos, self.ator, self.cat = acessos, ator, cat
+        reg = acessos._reg(usuario) if usuario else None
+        self.novo = reg is None
+        self.setWindowTitle('Novo usuário' if self.novo else f'Alterar {usuario}')
+        self.setStyleSheet(QSS); self.resize(520, 640)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(20, 18, 20, 18); v.setSpacing(8)
+        f = QtWidgets.QFormLayout(); f.setSpacing(8)
+        self.ed_user = QtWidgets.QLineEdit(usuario or ''); self.ed_user.setPlaceholderText('ex.: joao (sem espaço)')
+        self.ed_user.setEnabled(self.novo)
+        self.ed_nome = QtWidgets.QLineEdit((reg or {}).get('nome', ''))
+        self.cb_tipo = QtWidgets.QComboBox()
+        self.cb_tipo.addItem('Só os vendedores marcados', 'proprio')
+        if ator.dono or (reg and reg.get('tipo') == 'todos'):
+            self.cb_tipo.addItem('Todos os vendedores', 'todos')
+        if reg and reg.get('tipo') == 'supervisor':
+            self.cb_tipo.addItem('Supervisor — os marcados + equipe no WMC', 'supervisor')
+        i = self.cb_tipo.findData((reg or {}).get('tipo', 'proprio')); self.cb_tipo.setCurrentIndex(max(i, 0))
+        if reg and reg.get('dono'):
+            self.cb_tipo.setEnabled(False)
+        from .acessos import gestao as _g, cria as _c
+        self.cb_gestao = QtWidgets.QComboBox()
+        for txt, val in (('Ninguém (só a própria senha)', 'nenhuma'), ('Só vendedores', 'vendedores'),
+                         ('Todos, inclusive administradores', 'todos')):
+            self.cb_gestao.addItem(txt, val)
+        self.cb_gestao.setCurrentIndex(max(self.cb_gestao.findData(_g(reg) if reg else 'nenhuma'), 0))
+        self.ck_cria = QtWidgets.QCheckBox('Pode criar usuário novo'); self.ck_cria.setChecked(bool(reg) and _c(reg))
+        so_dono = ator.dono and not (reg and reg.get('dono'))
+        for w in (self.cb_gestao, self.ck_cria):
+            w.setEnabled(so_dono)
+        f.addRow('Usuário:', self.ed_user); f.addRow('Nome:', self.ed_nome)
+        f.addRow('Vê e lança para:', self.cb_tipo); f.addRow('Altera acessos de:', self.cb_gestao); f.addRow('', self.ck_cria)
+        if not ator.dono:
+            f.addRow('', QtWidgets.QLabel('<span style="color:#7b879e;font-size:11px">Permissões só o dono muda.</span>'))
+        v.addLayout(f)
+        self.lb_v = QtWidgets.QLabel('Vendedores que pode usar:'); self.lb_v.setStyleSheet('font-weight:700'); v.addWidget(self.lb_v)
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('🔎 buscar vendedor por nome ou código')
+        v.addWidget(self.busca)
+        self.lista = QtWidgets.QListWidget()
+        marcados = set((reg or {}).get('vendedores', []))
+        for cod, vd in sorted(cat.vendedores.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+            it = QtWidgets.QListWidgetItem(f"{vd.get('NOME')} ({cod})")
+            it.setData(QtCore.Qt.UserRole, int(cod))
+            it.setCheckState(QtCore.Qt.Checked if int(cod) in marcados else QtCore.Qt.Unchecked)
+            self.lista.addItem(it)
+        v.addWidget(self.lista, 1)
+        self.busca.textChanged.connect(self._filtrar)
+        self.cb_tipo.currentIndexChanged.connect(self._tipo_mudou); self._tipo_mudou()
+        self.erro = QtWidgets.QLabel(''); self.erro.setWordWrap(True); self.erro.setStyleSheet('color:#b91c1c;font-size:12px')
+        v.addWidget(self.erro)
+        rod = QtWidgets.QHBoxLayout(); rod.addStretch()
+        b0 = QtWidgets.QPushButton('Cancelar'); b0.setObjectName('sec'); b0.clicked.connect(self.reject)
+        b1 = QtWidgets.QPushButton('Salvar'); b1.clicked.connect(self._salvar)
+        rod.addWidget(b0); rod.addWidget(b1); v.addLayout(rod)
+
+    def _filtrar(self, t):
+        t = (t or '').lower()
+        for i in range(self.lista.count()):
+            it = self.lista.item(i); it.setHidden(bool(t) and t not in it.text().lower())
+
+    def _tipo_mudou(self):
+        adm = self.cb_tipo.currentData() == 'todos'
+        for w in (self.lb_v, self.busca, self.lista):
+            w.setEnabled(not adm)
+        self.lb_v.setText('Vê e lança para todos os vendedores.' if adm else 'Vendedores que vê e lança:')
+
+    def _salvar(self):
+        tipo = self.cb_tipo.currentData()
+        vends = [] if tipo == 'todos' else [self.lista.item(i).data(QtCore.Qt.UserRole)
+                                            for i in range(self.lista.count())
+                                            if self.lista.item(i).checkState() == QtCore.Qt.Checked]
+        if tipo != 'todos' and not vends:
+            self.erro.setText('Marque pelo menos um vendedor.'); return
+        senha = None
+        if self.novo:
+            d = DialogSenhaNova('Senha inicial', 'A pessoa entra com essa senha e o programa pede para ela trocar.', self)
+            if d.exec() != QtWidgets.QDialog.Accepted:
+                return
+            senha = d.senha
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            motivo = self.acessos.salvar_usuario(self.ator, self.ed_user.text(), self.ed_nome.text(), tipo, vends, senha,
+                                                 self.cb_gestao.currentData(), self.ck_cria.isChecked())
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if motivo:
+            self.erro.setText(motivo); return
+        self.accept()
+
+
+class TelaAcessos(QtWidgets.QDialog):
+    """Administradores: lista de usuários; redefinir senha, criar, alterar e remover (respeitando os níveis)."""
+    def __init__(self, acessos, ator, cat, pai=None):
+        super().__init__(pai)
+        self.acessos, self.ator, self.cat = acessos, ator, cat
+        self.setWindowTitle('WMC Vendas — Acessos'); self.setStyleSheet(QSS); self.resize(860, 600)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(10)
+        t = QtWidgets.QLabel('👥 Acessos'); t.setStyleSheet(f'color:{MARINHO};font-size:18px;font-weight:800'); v.addWidget(t)
+        regra = {'todos': 'Você altera todos (menos o dono).', 'vendedores': 'Você altera os vendedores.',
+                 'nenhuma': 'Você não altera ninguém.'}[ator.gestao]
+        if ator.dono:
+            regra = 'Você é o dono: altera todos e decide as permissões.'
+        elif ator.cria:
+            regra += ' Pode criar usuários.'
+        s = QtWidgets.QLabel(regra + '  Selecione a pessoa e escolha o que fazer.'); s.setStyleSheet('color:#5b6880')
+        v.addWidget(s)
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('🔎 buscar'); v.addWidget(self.busca)
+        self.tab = QtWidgets.QTableWidget(0, 6)
+        self.tab.setHorizontalHeaderLabels(['Usuário', 'Nome', 'Nível', 'Altera acessos de', 'Vendedores', 'Senha'])
+        self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tab.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tab.verticalHeader().setVisible(False)
+        self.tab.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        v.addWidget(self.tab, 1)
+        rod = QtWidgets.QHBoxLayout()
+        self.b_senha = QtWidgets.QPushButton('🔑 Redefinir senha'); self.b_senha.clicked.connect(self._senha)
+        self.b_edit = QtWidgets.QPushButton('✏ Alterar'); self.b_edit.setObjectName('sec'); self.b_edit.clicked.connect(self._editar)
+        self.b_rem = QtWidgets.QPushButton('🗑 Remover'); self.b_rem.setObjectName('sec'); self.b_rem.clicked.connect(self._remover)
+        b_novo = QtWidgets.QPushButton('＋ Novo usuário'); b_novo.setObjectName('sec'); b_novo.clicked.connect(self._novo)
+        b_novo.setVisible(ator.cria)
+        for b in (self.b_senha, self.b_edit, self.b_rem):
+            rod.addWidget(b)
+        b_hist = QtWidgets.QPushButton('🕘 Histórico'); b_hist.setObjectName('sec'); b_hist.clicked.connect(self._historico)
+        rod.addStretch(); rod.addWidget(b_hist); rod.addWidget(b_novo); v.addLayout(rod)
+        self.busca.textChanged.connect(self._preencher)
+        self.tab.itemSelectionChanged.connect(self._sel)
+        self.tab.doubleClicked.connect(lambda *_: self._senha())
+        self._preencher()
+
+    def _preencher(self, *_):
+        from .acessos import nivel, gestao, cria
+        GEST = {'nenhuma': '—', 'vendedores': 'vendedores', 'todos': 'todos'}
+        t = (self.busca.text() or '').lower()
+        linhas = [(u, r) for u, r in self.acessos.usuarios() if not t or t in u or t in r['nome'].lower()]
+        self.tab.setRowCount(len(linhas))
+        for i, (u, r) in enumerate(linhas):
+            vend = 'todos' if r['tipo'] == 'todos' or r.get('dono') else ', '.join(
+                f"{(self.cat.vendedor(c) or {}).get('NOME', '?')} ({c})" for c in r['vendedores'])
+            vals = (u, r['nome'], NIVEL_TXT[nivel(r)], GEST[gestao(r)] + (' · cria' if cria(r) else ''), vend,
+                    'inicial (falta trocar)' if r.get('inicial') else 'trocada pela pessoa')
+            for j, x in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(x)
+                if not self.acessos.pode_alterar(self.ator, u):
+                    it.setForeground(QtGui.QColor('#a3adbf'))
+                self.tab.setItem(i, j, it)
+        self.tab.resizeColumnsToContents(); self.tab.horizontalHeader().setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+        self._sel()
+
+    def _atual(self):
+        r = self.tab.currentRow()
+        return self.tab.item(r, 0).text() if r >= 0 and self.tab.item(r, 0) else None
+
+    def _sel(self):
+        u = self._atual(); pode = bool(u) and self.acessos.pode_alterar(self.ator, u)
+        self.b_senha.setEnabled(pode); self.b_edit.setEnabled(pode)
+        self.b_rem.setEnabled(pode and u != self.ator.usuario and self.ator.gestao != 'nenhuma')
+
+    def _rodar(self, fn):
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            return fn()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _senha(self):
+        u = self._atual()
+        if not u or not self.acessos.pode_alterar(self.ator, u):
+            return
+        d = DialogSenhaNova(f'Redefinir senha de {u}',
+                            'Digite a senha nova e passe para a pessoa. No próximo acesso o programa pede para ela trocar.', self)
+        if d.exec() != QtWidgets.QDialog.Accepted:
+            return
+        motivo = self._rodar(lambda: self.acessos.definir_senha(self.ator, u, d.senha))
+        if motivo:
+            QtWidgets.QMessageBox.warning(self, 'Redefinir senha', motivo); return
+        QtWidgets.QMessageBox.information(self, 'Redefinir senha', f'Pronto. Passe a senha nova para {u}.')
+        self._preencher()
+
+    def _editar(self):
+        u = self._atual()
+        if u and DialogUsuario(self.acessos, self.ator, self.cat, u, self).exec() == QtWidgets.QDialog.Accepted:
+            self._preencher()
+
+    def _novo(self):
+        if DialogUsuario(self.acessos, self.ator, self.cat, None, self).exec() == QtWidgets.QDialog.Accepted:
+            self._preencher()
+
+    def _historico(self):
+        h = self.acessos.historico()
+        d = QtWidgets.QDialog(self); d.setWindowTitle('Histórico dos acessos'); d.setStyleSheet(QSS); d.resize(620, 520)
+        v = QtWidgets.QVBoxLayout(d)
+        busca = QtWidgets.QLineEdit(); busca.setPlaceholderText('🔎 buscar (nome, data...)'); v.addWidget(busca)
+        tab = QtWidgets.QTableWidget(len(h), 2); tab.setHorizontalHeaderLabels(['Quando', 'O que aconteceu'])
+        tab.verticalHeader().setVisible(False); tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        for i, (q, a) in enumerate(h):
+            dt = f'{q[8:10]}/{q[5:7]}/{q[:4]} {q[11:16]}'
+            tab.setItem(i, 0, QtWidgets.QTableWidgetItem(dt)); tab.setItem(i, 1, QtWidgets.QTableWidgetItem(a))
+        tab.resizeColumnToContents(0); tab.horizontalHeader().setStretchLastSection(True); v.addWidget(tab)
+        busca.textChanged.connect(lambda t: [tab.setRowHidden(i, bool(t) and t.lower() not in
+                                             (tab.item(i, 0).text() + tab.item(i, 1).text()).lower())
+                                             for i in range(tab.rowCount())])
+        if not h:
+            v.addWidget(QtWidgets.QLabel('Nada registrado ainda — as próximas mudanças aparecem aqui.'))
+        d.exec()
+
+    def _remover(self):
+        u = self._atual()
+        if not u or QtWidgets.QMessageBox.question(
+                self, 'Remover', f'Tirar o acesso de {u}? Ele não consegue mais entrar no programa.') != QtWidgets.QMessageBox.Yes:
+            return
+        motivo = self._rodar(lambda: self.acessos.remover(self.ator, u))
+        if motivo:
+            QtWidgets.QMessageBox.warning(self, 'Remover', motivo); return
+        self._preencher()
+
+
 class DialogLogin(QtWidgets.QDialog):
     """Tela de login: usuário e senha. Devolve o perfil via self.perfil."""
     def __init__(self, acessos, pai=None):
@@ -1207,6 +1504,9 @@ class DialogLogin(QtWidgets.QDialog):
         v.addWidget(self.ed_user); v.addWidget(self.ed_pass)
         self.erro = QtWidgets.QLabel(''); self.erro.setStyleSheet('color:#b91c1c;font-size:12px'); v.addWidget(self.erro)
         b = QtWidgets.QPushButton('Entrar'); b.clicked.connect(self._entrar); v.addWidget(b)
+        if acessos.offline:
+            off = QtWidgets.QLabel('Sem internet: entrando com a última cópia dos acessos.')
+            off.setStyleSheet('color:#8a6400;font-size:11px'); v.addWidget(off)
         self.ed_user.setFocus()
 
     def _entrar(self):
@@ -1225,7 +1525,7 @@ class TelaMenu(QtWidgets.QMainWindow):
         super().__init__()
         self.acessos = acessos
         self.cat = Catalogo()
-        self.regras = Regras()
+        self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
         self.perfil = perfil
         self._janelas = []  # mantém referência das janelas abertas
         self.setWindowTitle('WMC Vendas (Freedom)')
@@ -1251,9 +1551,9 @@ class TelaMenu(QtWidgets.QMainWindow):
             cq = QtWidgets.QVBoxLayout(); cq.setSpacing(4); cq.addWidget(quem, 0, QtCore.Qt.AlignRight)
             if self.acessos:
                 lk = QtWidgets.QHBoxLayout(); lk.addStretch()
-                if self.perfil.todos:
-                    br = QtWidgets.QPushButton('Redefinir senha de alguém'); br.setObjectName('sec')
-                    br.setStyleSheet('padding:5px 10px;font-size:12px'); br.clicked.connect(self._redefinir_senha)
+                if self.acessos.pode_gerenciar(self.perfil):
+                    br = QtWidgets.QPushButton('👥 Acessos'); br.setObjectName('sec')
+                    br.setStyleSheet('padding:5px 10px;font-size:12px'); br.clicked.connect(self._abrir_acessos)
                     lk.addWidget(br)
                 bt = QtWidgets.QPushButton('🔑 Trocar minha senha'); bt.setObjectName('sec')
                 bt.setStyleSheet('padding:5px 10px;font-size:12px'); bt.clicked.connect(self._trocar_senha)
@@ -1286,6 +1586,21 @@ class TelaMenu(QtWidgets.QMainWindow):
         self._t_controle = QtCore.QTimer(self); self._t_controle.setInterval(10 * 60 * 1000)
         self._t_controle.timeout.connect(self._conferir_controle); self._t_controle.start()
 
+        # outros PCs: a cada 30 min busca dados/tabelas novos; a cada 6 h, versão nova do programa
+        if locais.NUVEM:
+            self._t_dados = QtCore.QTimer(self); self._t_dados.setInterval(30 * 60 * 1000)
+            self._t_dados.timeout.connect(self._buscar_dados); self._t_dados.start()
+        self._t_versao = QtCore.QTimer(self); self._t_versao.setInterval(6 * 3600 * 1000)
+        self._t_versao.timeout.connect(_buscar_versao_2o_plano); self._t_versao.start()
+
+    def _buscar_dados(self):
+        """Recarrega catálogo e tabelas se mudaram (as telas abertas depois já usam os novos)."""
+        try:
+            if nuvem.baixar_dados() == 'novo':
+                self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
+        except Exception:
+            pass   # sem internet: segue com o que tem
+
     def _conferir_controle(self):
         controle.conferir()
         motivo = controle.estado(self.perfil.usuario if self.perfil else None)
@@ -1297,28 +1612,14 @@ class TelaMenu(QtWidgets.QMainWindow):
     def _trocar_senha(self, convite=False):
         DialogTrocarSenha(self.acessos, self.perfil.usuario, convite, self).exec()
 
-    def _redefinir_senha(self):
-        trocadas = [(u, n) for u, n, t in self.acessos.usuarios() if t]
-        if not trocadas:
-            QtWidgets.QMessageBox.information(self, 'Redefinir senha',
-                'Ninguém trocou a senha ainda — todos usam a senha da planilha Acessos.xlsx.')
-            return
-        itens = [f'{u} — {n}' for u, n in trocadas]
-        esc, ok = QtWidgets.QInputDialog.getItem(self, 'Redefinir senha',
-            'Quem esqueceu a senha?\n(volta para a senha da planilha Acessos.xlsx)', itens, 0, False)
-        if not ok:
-            return
-        u = esc.split(' — ', 1)[0]
-        if QtWidgets.QMessageBox.question(self, 'Redefinir senha',
-                f'Voltar {u} para a senha da planilha?') == QtWidgets.QMessageBox.Yes:
-            self.acessos.redefinir_senha(u)
-            QtWidgets.QMessageBox.information(self, 'Redefinir senha',
-                f'Pronto. {u} entra de novo com a senha da planilha e pode trocar depois.')
+    def _abrir_acessos(self):
+        TelaAcessos(self.acessos, self.perfil, self.cat, self).exec()
 
     @staticmethod
     def _data_dados():
         """'dados de dd/mm/aaaa hh:mm' (atualização automática); avisa se tiver mais de 2 dias."""
-        cam = os.path.join(BASE, 'dados', 'ultima_atualizacao.txt')
+        from .locais import DADOS
+        cam = os.path.join(DADOS, 'ultima_atualizacao.txt')
         try:
             txt = open(cam, encoding='utf-8').read().strip()
             from datetime import datetime
@@ -1398,8 +1699,9 @@ class TelaMenu(QtWidgets.QMainWindow):
         promos = [f"{promo[0]}: {real(promo[1])}"] if promo else []
         por_uf = []
         for uf in ('PR', 'SP', 'SC', 'RS', 'RJ', 'CE'):
-            d = self.regras.empresa(uf, ncm=p.get('COD_NCM'), codgrupo=p.get('CODGRUPO'), codfamilia=p.get('CODFAMILIA'))
-            por_uf.append(f"{uf}→{d['empresa']}")
+            d = self.regras.empresa(uf, ncm=p.get('COD_NCM'), codgrupo=p.get('CODGRUPO'), codfamilia=p.get('CODFAMILIA'),
+                                    codclasse=p.get('CODCLASSFISCAL'))
+            por_uf.append(f"{uf}→{d['empresa'] if d['empresa'] is not None else '⛔'}")
         linhas = [('Código', cod), ('Unidade', p.get('UN') or '—'), ('NCM', p.get('COD_NCM') or '—'),
                   ('Categoria', dec['categoria']),
                   ('Preço de venda', real(_f(p.get('PRECOVENDA')) or 0)),
@@ -1439,7 +1741,22 @@ def aviso_bloqueio(motivo, pai=None):
     QtWidgets.QMessageBox.critical(pai, 'WMC Vendas desativado', f'{motivo}\n\nFale com o administrador.')
 
 
+def _buscar_versao_2o_plano():
+    import threading
+    from . import atualizador
+
+    def rodar():
+        try:
+            atualizador.verificar_e_baixar()
+        except Exception:
+            pass
+    threading.Thread(target=rodar, daemon=True).start()
+
+
 def main():
+    from . import atualizador
+    if atualizador.aplicar_pendente():      # versão nova já baixada: trocou o .exe e reabriu
+        return
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(QtGui.QIcon(LOGO) if os.path.exists(LOGO) else QtGui.QIcon())
     # botões das caixas em português (Sim/Não/Cancelar) e visual claro mesmo com Windows escuro
@@ -1455,18 +1772,32 @@ def main():
     motivo = controle.estado()
     if motivo:
         aviso_bloqueio(motivo); return
+    if locais.NUVEM:                         # outros PCs: dados vêm do GitHub privado (criptografados)
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            nuvem.baixar_dados()
+        except Exception as e:
+            if not os.path.exists(os.path.join(locais.DADOS, 'produtos.json')):
+                QtWidgets.QApplication.restoreOverrideCursor()
+                QtWidgets.QMessageBox.critical(None, 'WMC Vendas', f'Não consegui baixar os dados.\n\n{e}\n\n'
+                                               'Confira a internet e abra de novo.')
+                return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
     acessos = Acessos()
-    perfil = None
-    if acessos.existe():
-        login = DialogLogin(acessos)
-        if login.exec() != QtWidgets.QDialog.Accepted:
-            return  # cancelou o login
-        perfil = login.perfil
-        motivo = controle.estado(perfil.usuario)
-        if motivo:
-            aviso_bloqueio(motivo); return
-    # sem planilha de acessos ainda: entra sem restrição (configure acessos/Acessos.xlsx)
-    m = TelaMenu(perfil, acessos if perfil else None); m.show()
+    if not acessos.existe():
+        QtWidgets.QMessageBox.critical(None, 'WMC Vendas', 'Não consegui carregar os acessos.\n\n'
+                                       f'{acessos.erro or "lista vazia"}\n\nConfira a internet e abra de novo.')
+        return
+    login = DialogLogin(acessos)
+    if login.exec() != QtWidgets.QDialog.Accepted:
+        return  # cancelou o login
+    perfil = login.perfil
+    motivo = controle.estado(perfil.usuario)
+    if motivo:
+        aviso_bloqueio(motivo); return
+    m = TelaMenu(perfil, acessos); m.show()
+    _buscar_versao_2o_plano()
     if perfil and getattr(login, 'senha_padrao', False):
         QtCore.QTimer.singleShot(300, lambda: m._trocar_senha(convite=True))
     sys.exit(app.exec())

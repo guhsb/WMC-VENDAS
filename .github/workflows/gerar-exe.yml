@@ -1,0 +1,80 @@
+name: Gerar EXE
+
+# Todo push na main: se a VERSAO de wmc_vendas/versao.py ainda não foi publicada, monta o
+# "WMC Vendas.exe" e publica como Release no repositório PRIVADO de dados (o .exe leva a chave
+# dos dados, por isso não fica público). Os PCs se atualizam sozinhos (wmc_vendas/atualizador.py).
+# Segredos (Settings > Secrets > Actions): WMC_CHAVE (chave dos dados) e WMC_TOKEN (token só do repo de dados).
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    env:
+      REPO_DADOS: guhsb/WMC-VENDAS-DADOS
+      GH_TOKEN: ${{ secrets.WMC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versão
+        id: ver
+        shell: bash
+        run: |
+          VER=$(sed -n "s/^VERSAO = '\([0-9.]*\)'.*/\1/p" wmc_vendas/versao.py)
+          test -n "$VER" || { echo "::error::sem VERSAO em wmc_vendas/versao.py"; exit 1; }
+          echo "versao=$VER" >> "$GITHUB_OUTPUT"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::Falta o segredo WMC_TOKEN: o .exe não foi gerado."; echo "publicar=nao" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh release view "v$VER" --repo "$REPO_DADOS" >/dev/null 2>&1; then
+            echo "Versão $VER já publicada: nada a fazer."; echo "publicar=nao" >> "$GITHUB_OUTPUT"
+          else
+            echo "publicar=sim" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.ver.outputs.publicar == 'sim'
+        with:
+          python-version: '3.12'
+
+      - name: Bibliotecas
+        if: steps.ver.outputs.publicar == 'sim'
+        run: python -m pip install PySide6==6.12.0 requests==2.34.2 openpyxl==3.1.5 cryptography==50.0.2 pyinstaller==6.22.3
+
+      - name: Segredos (embaralhados, só dentro do .exe)
+        if: steps.ver.outputs.publicar == 'sim'
+        shell: bash
+        env:
+          WMC_CHAVE: ${{ secrets.WMC_CHAVE }}
+        run: |
+          python - <<'PY'
+          import base64, hashlib, json, os
+          d = json.dumps({'chave': os.environ['WMC_CHAVE'], 'token': os.environ['GH_TOKEN'],
+                          'repo_dados': os.environ['REPO_DADOS']}).encode()
+          m = hashlib.sha256(b'wmc-vendas-freedom').digest()
+          e = base64.b64encode(bytes(b ^ m[i % 32] for i, b in enumerate(d))).decode()
+          open('wmc_vendas/_segredos.py', 'w').write(f"D = '{e}'\n")
+          PY
+
+      - name: Montar o EXE
+        if: steps.ver.outputs.publicar == 'sim'
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name "WMC Vendas"
+          --add-data "wmc_vendas\recursos;wmc_vendas\recursos"
+          --hidden-import wmc_vendas._segredos --exclude-module tkinter --exclude-module firebirdsql
+          --distpath dist rodar.pyw
+
+      - name: Publicar no repositório privado
+        if: steps.ver.outputs.publicar == 'sim'
+        shell: bash
+        run: |
+          test -s "dist/WMC Vendas.exe"
+          cp "dist/WMC Vendas.exe" "WMC-Vendas.exe"
+          gh release create "v${{ steps.ver.outputs.versao }}" "WMC-Vendas.exe" --repo "$REPO_DADOS" \
+            --title "WMC Vendas ${{ steps.ver.outputs.versao }}" --notes "Os PCs baixam sozinhos (ao abrir e a cada 6 h)." --latest=false

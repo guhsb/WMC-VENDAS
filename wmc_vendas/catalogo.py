@@ -11,7 +11,7 @@ import re
 import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DADOS = os.path.join(BASE, 'dados')
+from .locais import DADOS, REGRAS  # noqa: E402  (pastas: projeto ou %APPDATA% no .exe)
 
 # sufixos de nome que indicam a empresa (para agrupar "a mesma pessoa")
 _SUFIXO = re.compile(
@@ -27,10 +27,13 @@ def nome_base(nome):
 def _consultar(sql):
     """Conexão só-leitura com charset NONE: evita erro de transliteração em cadastros
     com caractere fora do padrão; bytes de texto viram str (cp1252, tolerante)."""
-    sys.path.insert(0, os.path.join(os.path.dirname(BASE), 'auditoria-fiscal'))
     import firebirdsql
-    from config import carregar_env
-    env = carregar_env()
+    if os.environ.get('FB_PASSWORD'):      # robô do GitHub (segredos) ou outro servidor
+        env = os.environ
+    else:                                  # PC da usuária: credenciais fora do OneDrive
+        sys.path.insert(0, os.path.join(os.path.dirname(BASE), 'auditoria-fiscal'))
+        from config import carregar_env
+        env = carregar_env()
     con = firebirdsql.connect(
         host=env['FB_HOST'], port=int(env['FB_PORT']), database=env['FB_DATABASE'],
         user=env['FB_USER'], password=env['FB_PASSWORD'], charset='ISO8859_1',
@@ -56,7 +59,7 @@ def gerar_cache():
     """Baixa produtos e clientes da réplica para dados/*.json."""
     os.makedirs(DADOS, exist_ok=True)
     produtos = _consultar("""
-        select p.CODPRODUTO, p.PRODUTO, cf.COD_NCM, p.CODGRUPO, p.CODFAMILIA, p.UN,
+        select p.CODPRODUTO, p.PRODUTO, cf.COD_NCM, p.CODCLASSFISCAL, p.CODGRUPO, p.CODFAMILIA, p.UN,
                p.PRECOVENDA, p.PRECOMINIMO, p.PRECOMAXIMO, p.ESTOQUEATUAL, p.SITUACAO
         from PRODUTOS p left join CLASSFISCAL cf on cf.CODCLASSFISCAL=p.CODCLASSFISCAL
         where p.SITUACAO='A'""")
@@ -66,7 +69,7 @@ def gerar_cache():
 
     clientes = _consultar("""
         select c.CODCLIENTE, c.NOME, c.SITUACAO, c.STATUS_FINAN, c.CODCPAGTO, c.CODPORTADOR,
-               c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO,
+               c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO, c.CONTRIBUINTE,
                ci.UF, c.ID
         from CLIENTES c left join CIDADES ci on ci.CODCIDADE=c.CODCIDADE""")
     _salvar('clientes.json', clientes, 'CODCLIENTE')
@@ -158,6 +161,20 @@ def gerar_cache():
     portadores = {str(r['CODPORTADOR']): (r.get('DESCRICAO') or '').strip() for r in port_rows}
     _dump('portadores.json', portadores)
 
+    # vendedor de cada pessoa em cada empresa — automático pelo cadastro do ERP (antes era planilha)
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'gerar_vendedores', os.path.join(BASE, 'regras', 'gerar_vendedores.py'))
+        gv = importlib.util.module_from_spec(spec); spec.loader.exec_module(gv)
+        _dump('vendedores_empresa.json', [[l[0], l[1], l[4]] for l in gv.linhas()])
+    except Exception as e:
+        print('vendedores por empresa (automático) falhou:', e)
+
+    # regras fiscais do ERP (ICMS-ST / FCP-ST estimado no pedido)
+    from .fiscal import gerar as gerar_fiscal
+    _dump('fiscal.json', gerar_fiscal(_consultar))
+
     print(f'cache: {len(produtos)} produtos, {len(clientes)} clientes, {len(vendedores)} vendedores, '
           f'{len(mapa_listas)} listas, {len(precos)} preços de lista, {len(vig)} promoções vigentes, '
           f'{len(cpagtos)} condições de pagamento em {DADOS}')
@@ -188,6 +205,8 @@ class Catalogo:
         self.precos_lista = self._ler('precos_lista.json', obrigatorio=False)  # {codlista: {prod: preco}}
         self.cliente_lista = self._ler('cliente_lista.json', obrigatorio=False)  # {cliente: codlista}
         self.promocoes = self._ler('promocoes.json', obrigatorio=False) or {'nomes': {}, 'prods': {}, 'eleg': {}}
+        from .fiscal import Fiscal
+        self.fiscal = Fiscal(self._ler('fiscal.json', obrigatorio=False))
         self._indexar_vendedores()
 
     @staticmethod
@@ -259,11 +278,16 @@ class Catalogo:
         return None
 
     def _tabela_vendedores(self):
-        """regras/Vendedores por Empresa.xlsx (editável): {(pessoa, empresa, UF ou ''): código}."""
+        """{(pessoa, empresa, UF ou ''): código}. Base AUTOMÁTICA (dados/vendedores_empresa.json, refeita a
+        cada atualização pelo cadastro do ERP). A planilha 'Vendedores por Empresa.xlsx' só vale para
+        EXCEÇÕES por estado do cliente (linhas com a coluna Estado preenchida)."""
         if hasattr(self, '_tab_vend'):
             return self._tab_vend
         self._tab_vend = {}
-        cam = os.path.join(os.path.dirname(DADOS), 'regras', 'Vendedores por Empresa.xlsx')
+        auto = self._ler('vendedores_empresa.json', obrigatorio=False) or []
+        for pessoa, emp, cod in auto:
+            self._tab_vend[(nome_base(str(pessoa)), int(emp), '')] = int(cod)
+        cam = os.path.join(REGRAS, 'Vendedores por Empresa.xlsx')
         if os.path.exists(cam):
             try:
                 from openpyxl import load_workbook
@@ -272,6 +296,8 @@ class Catalogo:
                     if not r or not r[0] or r[1] in (None, '') or r[4] in (None, ''):
                         continue
                     chave = (nome_base(str(r[0])), int(r[1]), str(r[3] or '').strip().upper())
+                    if auto and not chave[2]:
+                        continue   # sem estado = já vem automático do ERP
                     self._tab_vend[chave] = int(r[4])
             except Exception as e:
                 print('tabela de vendedores com problema:', e)

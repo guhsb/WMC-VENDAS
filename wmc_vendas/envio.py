@@ -22,7 +22,7 @@ UA = 'Dalvik/2.1.0 (Linux; U; Android 13; WMC Vendas PC)'
 ID_INICIAL = 500000
 PASTA_APP = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'WMC Vendas')
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PASTA_LOG = os.path.join(BASE, 'dados', 'enviados')
+from .locais import ENVIADOS as PASTA_LOG  # noqa: E402
 
 
 class ErroEnvio(Exception):

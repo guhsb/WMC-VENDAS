@@ -25,8 +25,8 @@ ESTADOS_COM_REGRA = ('SP', 'RS', 'SC', 'RJ')
 class Regras:
     def __init__(self, caminho_xlsx=None):
         if caminho_xlsx is None:
-            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            caminho_xlsx = os.path.join(base, 'regras', 'Regras de Lancamento.xlsx')
+            from .locais import REGRAS
+            caminho_xlsx = os.path.join(REGRAS, 'Regras de Lancamento.xlsx')
         self.caminho = caminho_xlsx
         self._carregar()
 
@@ -92,14 +92,24 @@ class Regras:
                 return c
         return SEM_CATEGORIA
 
-    def empresa(self, uf_cliente, ncm=None, codgrupo=None, codfamilia=None):
-        """Devolve dict: empresa (código), categoria, origem, aviso.
+    fiscal = None   # Fiscal do catálogo: com ele, quem decide a empresa é o CST do ERP
 
+    def empresa(self, uf_cliente, ncm=None, codgrupo=None, codfamilia=None, codclasse=None, contribuinte=True):
+        """Devolve dict: empresa (código), categoria, origem, aviso.
+        Com self.fiscal e codclasse: a EMPRESA vem do ERP (CST 299/999 = bloqueio; ver fiscal.empresa_lancamento);
+        a planilha fica só para a categoria (exibição). Empresa None = bloqueado para faturar.
         uf_cliente: sigla do estado do cliente (ex. 'SP'). Vazio/None -> tratado como 'Outros'.
         """
         uf = (uf_cliente or '').strip().upper()
         categoria = self.categoria_do_produto(ncm, codgrupo, codfamilia)
         aviso = ''
+        if self.fiscal is not None and self.fiscal.ok and codclasse not in (None, ''):
+            filial = self.uf_empresa.get(uf) if uf in ESTADOS_COM_REGRA else None
+            if filial == self.matriz:
+                filial = None
+            emp, motivo = self.fiscal.empresa_lancamento(codclasse, uf, filial, self.matriz, contribuinte)
+            quem = 'BLOQUEADO' if emp is None else ('FREEDOM' if emp == self.matriz else 'FILIAL')
+            return {'empresa': emp, 'categoria': categoria, 'quem': quem, 'aviso': '', 'motivo': motivo}
 
         if categoria == SEM_CATEGORIA:
             aviso = 'Produto sem categoria na tabela — lançado pela matriz; confira o ICMS.'

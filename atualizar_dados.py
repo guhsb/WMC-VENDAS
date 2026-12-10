@@ -36,6 +36,15 @@ def main():
         return 1
     with open(MARCA, 'w', encoding='utf-8') as f:
         f.write(f"{datetime.now():%d/%m/%Y %H:%M}")
+    _log('dados atualizados neste PC')
+    # publica (criptografado) no GitHub privado para os outros PCs
+    try:
+        from wmc_vendas import nuvem
+        kb = nuvem.publicar_dados() // 1024
+        _log(f'publicado para os outros PCs ({kb} KB)')
+    except Exception as e:
+        _log(f'FALHOU ao publicar para os outros PCs: {e}')
+        return 2
     _log('ok')
     return 0
 

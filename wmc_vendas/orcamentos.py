@@ -8,9 +8,9 @@ import json
 import os
 from datetime import datetime
 
-from .catalogo import DADOS
+from .locais import ORCAMENTOS
 
-PASTA = os.path.join(DADOS, 'orcamentos')
+PASTA = ORCAMENTOS
 
 
 def _garantir():

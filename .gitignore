@@ -11,3 +11,6 @@ __pycache__/
 build/
 dist/
 *.log
+
+# segredos gerados na montagem do .exe (chave e token)
+wmc_vendas/_segredos.py

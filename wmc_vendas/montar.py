@@ -15,6 +15,7 @@ class Montador:
     def __init__(self, catalogo=None, regras=None):
         self.cat = catalogo or Catalogo()
         self.regras = regras or Regras()
+        self.regras.fiscal = self.cat.fiscal   # empresa pelo CST do ERP
 
     def montar(self, pedidos_brutos):
         """Devolve lista de pedidos prontos (um por empresa)."""
@@ -35,6 +36,10 @@ class Montador:
                 avisos.append('Cliente com financeiro bloqueado.')
             if str(cliente.get('SITUACAO') or 'A').upper() == 'I':
                 erros.append('Cliente inativo.')
+
+        if cliente is not None and str(cliente.get('EXIGIR_OC') or '').upper() == 'T' \
+                and not str(pb.get('oc') or '').strip():
+            erros.append('Este cliente exige o número da OC (ordem de compra) — preencha o campo OC.')
 
         if cliente is not None and not (_int(pb.get('cpagto')) or cliente.get('CODCPAGTO')):
             erros.append('Cliente sem condição de pagamento no cadastro — escolha a condição.')
@@ -68,7 +73,28 @@ class Montador:
                 else:
                     nome_emp = EMPRESAS.get(emp, f'empresa {emp}')
                     avisos_emp.append(f'Vendedor sem cadastro em {nome_emp} — inclua na tabela "Vendedores por Empresa".')
+            # ICMS-ST / FCP-ST estimados (mesmas regras do ERP), sobre o valor com o desconto do pedido
+            pct = float(pb.get('desconto') or 0)
+            contrib = str((cliente or {}).get('CONTRIBUINTE') or 'T').upper() != 'F'
+            for i in itens:
+                prod = self.cat.produto(i['produto_cod']) or {}
+                x = self.cat.fiscal.calcular(i['produto_cod'], prod.get('CODCLASSFISCAL'), emp, uf,
+                                             i['qtde'] * i['preco'] * (1 - pct / 100), contrib)
+                i['st'], i['fcp'], i['mva'], i['aliq_st'], i['fcp_perc'] = \
+                    x['st'], x['fcp'], x['mva'], x['aliq_st'], x['fcp_perc']
+            sem_regra = self.cat.fiscal.ok and any(not self.cat.fiscal.regra(
+                i['produto_cod'], (self.cat.produto(i['produto_cod']) or {}).get('CODCLASSFISCAL'), emp, uf, contrib)
+                for i in itens)
+            if sem_regra:
+                avisos_emp.append(f'Algum produto sem regra de ICMS para {uf} em {EMPRESAS.get(emp, emp)} '
+                                  '— o ERP pode recusar a nota; confira a classificação fiscal.')
+            total = round(sum(i['qtde'] * i['preco'] for i in itens), 2)
+            liquido = round(total * (1 - pct / 100), 2)
+            st_tot = round(sum(i['st'] for i in itens), 2)
+            fcp_tot = round(sum(i['fcp'] for i in itens), 2)
             saida.append({
+                'st': st_tot, 'fcp': fcp_tot, 'liquido': liquido,
+                'total_nota': round(liquido + st_tot + fcp_tot, 2),
                 'origem': pb.get('origem'), 'vendedor': vend_emp,
                 'cliente': cod_cli, 'cliente_nome': (cliente or {}).get('NOME', '?'),
                 'uf': uf, 'empresa': emp, 'empresa_nome': EMPRESAS.get(emp, f'empresa {emp}'),
@@ -80,7 +106,7 @@ class Montador:
                 'itens': itens, 'avisos': avisos_emp,
                 'erros': list(erros),
                 'dividido': multi,
-                'total': round(sum(i['qtde'] * i['preco'] for i in itens), 2),
+                'total': total,
             })
         if erros and not saida:  # pedido sem nenhum item válido: ainda reporta o erro
             saida.append({'origem': pb.get('origem'), 'vendedor': vendedor, 'cliente': cod_cli,
@@ -131,8 +157,12 @@ class Montador:
             emp = _int(empresa_forcada)
             categoria = '(informada na planilha)'
         else:
-            dec = self.regras.empresa(uf, ncm=prod.get('COD_NCM'),
-                                      codgrupo=prod.get('CODGRUPO'), codfamilia=prod.get('CODFAMILIA'))
+            contrib = str((cliente or {}).get('CONTRIBUINTE') or 'T').upper() != 'F'
+            dec = self.regras.empresa(uf, ncm=prod.get('COD_NCM'), codgrupo=prod.get('CODGRUPO'),
+                                      codfamilia=prod.get('CODFAMILIA'), codclasse=prod.get('CODCLASSFISCAL'),
+                                      contribuinte=contrib)
+            if dec['empresa'] is None:
+                return {**base, 'erro': f"Produto {cod}: {dec.get('motivo')}"}
             emp = dec['empresa']
             categoria = dec['categoria']
             if dec['aviso']:
