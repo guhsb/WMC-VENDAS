@@ -146,8 +146,8 @@ def gerar_cache():
         if r.get('CODVENDEDOR'): e['vendedores'].append(int(r['CODVENDEDOR']))
     _dump('promocoes.json', {'nomes': vig, 'prods': promo_prods, 'eleg': eleg})
 
-    # condições de pagamento (para escolher no pedido)
-    cpag_rows = _consultar("select CODCPAGTO, DESCRICAO from Z_CPAGTO where DESCRICAO is not null")
+    # condições de pagamento (para escolher no pedido) — tabela CPAGTO (Z_CPAGTO é só o histórico)
+    cpag_rows = _consultar("select CODCPAGTO, DESCRICAO from CPAGTO where DESCRICAO is not null")
     cpagtos = {}
     for r in cpag_rows:
         cpagtos[str(r['CODCPAGTO'])] = (r.get('DESCRICAO') or '').strip()
@@ -258,13 +258,38 @@ class Catalogo:
             return self.promocoes.get('nomes', {}).get(np, f'Promoção {np}'), prods[cod]
         return None
 
-    def vendedor_na_empresa(self, cod, empresa):
+    def _tabela_vendedores(self):
+        """regras/Vendedores por Empresa.xlsx (editável): {(pessoa, empresa, UF ou ''): código}."""
+        if hasattr(self, '_tab_vend'):
+            return self._tab_vend
+        self._tab_vend = {}
+        cam = os.path.join(os.path.dirname(DADOS), 'regras', 'Vendedores por Empresa.xlsx')
+        if os.path.exists(cam):
+            try:
+                from openpyxl import load_workbook
+                ws = load_workbook(cam, read_only=True, data_only=True).active
+                for r in ws.iter_rows(min_row=5, values_only=True):
+                    if not r or not r[0] or r[1] in (None, '') or r[4] in (None, ''):
+                        continue
+                    chave = (nome_base(str(r[0])), int(r[1]), str(r[3] or '').strip().upper())
+                    self._tab_vend[chave] = int(r[4])
+            except Exception as e:
+                print('tabela de vendedores com problema:', e)
+        return self._tab_vend
+
+    def vendedor_na_empresa(self, cod, empresa, uf=None):
         """Código do mesmo vendedor na empresa dada (ex. 258 na empresa 8 -> 259).
-        Devolve o próprio cod se já for dessa empresa; None se a pessoa não tem cadastro lá."""
+        1º a tabela 'Vendedores por Empresa.xlsx' (estado do cliente, depois 'todos');
+        senão o próprio cod se já for dessa empresa, ou o cadastro da pessoa lá; None se não tem."""
+        base = self.pessoa_de.get(str(cod))
+        tab = self._tabela_vendedores()
+        if base is not None and empresa is not None:
+            for chave in ((base, int(empresa), (uf or '').strip().upper()), (base, int(empresa), '')):
+                if chave in tab:
+                    return tab[chave]
         v = self.vendedor(cod)
         if v and v.get('CODEMPRESA') == empresa:
             return int(cod)
-        base = self.pessoa_de.get(str(cod))
         if base is None:
             return None
         return self.pessoas.get(base, {}).get(empresa)

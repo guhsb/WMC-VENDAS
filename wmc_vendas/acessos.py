@@ -8,8 +8,12 @@ Cada acesso: usuário, senha, nome, tipo ('todos'|'supervisor'|'proprio'), vende
                        A equipe sai do WMC: trocou o supervisor lá, a equipe muda sozinha.
 - tipo 'proprio'    -> só os códigos da coluna Vendedores.
 """
+import hashlib
+import hmac
 import json
 import os
+import secrets
+from datetime import datetime
 
 from openpyxl import load_workbook
 
@@ -84,13 +88,81 @@ class Acessos:
             })
         return linhas
 
+    # ---------------------------------------------------------- senhas trocadas pela pessoa
+    # Ficam em acessos/senhas.json, embaralhadas (PBKDF2 + sal): ninguém lê a senha.
+    # Quem não trocou continua com a senha da planilha. Redefinir = apagar a linha do json.
+    def _arq_senhas(self):
+        return os.path.join(os.path.dirname(self.caminho), 'senhas.json')
+
+    def _senhas(self):
+        try:
+            with open(self._arq_senhas(), encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _gravar_senhas(self, d):
+        tmp = self._arq_senhas() + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self._arq_senhas())
+
+    @staticmethod
+    def _hash(senha, sal):
+        return hashlib.pbkdf2_hmac('sha256', senha.encode('utf-8'), bytes.fromhex(sal), 200_000).hex()
+
+    def _linha(self, usuario):
+        u = (usuario or '').strip().lower()
+        return next((a for a in self._linhas if a['usuario'].lower() == u), None)
+
+    def _confere(self, a, senha):
+        senha = (senha or '').strip()
+        trocada = self._senhas().get(a['usuario'].lower())
+        if trocada:
+            return hmac.compare_digest(self._hash(senha, trocada['sal']), trocada['hash'])
+        return a['senha'] == senha
+
     def login(self, usuario, senha):
         """Devolve Perfil se usuário+senha baterem, senão None."""
-        u = (usuario or '').strip().lower()
-        for a in self._linhas:
-            if a['usuario'].lower() == u and a['senha'] == (senha or '').strip():
-                return Perfil(a['usuario'], a['nome'], a['tipo'], a['vendedores'])
+        a = self._linha(usuario)
+        if a and self._confere(a, senha):
+            return Perfil(a['usuario'], a['nome'], a['tipo'], a['vendedores'])
         return None
+
+    def senha_padrao(self, usuario, senha):
+        """True se a pessoa ainda usa a senha padrão/da planilha (convite para trocar)."""
+        a = self._linha(usuario)
+        return bool(a) and a['usuario'].lower() not in self._senhas() and a['senha'] == (senha or '').strip()
+
+    def trocar_senha(self, usuario, atual, nova):
+        """Troca a senha. Devolve '' se deu certo, senão o motivo."""
+        a = self._linha(usuario)
+        if not a or not self._confere(a, atual):
+            return 'A senha atual está errada.'
+        nova = (nova or '').strip()
+        if len(nova) < 6:
+            return 'A senha nova precisa ter pelo menos 6 caracteres.'
+        if nova == a['senha'] or nova.lower() in (a['usuario'].lower(), '123456', '1234567890'):
+            return 'Essa senha é fácil demais. Escolha outra.'
+        if nova == (atual or '').strip():
+            return 'A senha nova é igual à atual.'
+        sal = secrets.token_hex(16)
+        d = self._senhas()
+        d[a['usuario'].lower()] = {'sal': sal, 'hash': self._hash(nova, sal),
+                                   'trocada': datetime.now().strftime('%Y-%m-%d %H:%M')}
+        self._gravar_senhas(d)
+        return ''
+
+    def redefinir_senha(self, usuario):
+        """Admin: volta a pessoa para a senha da planilha."""
+        d = self._senhas()
+        if d.pop((usuario or '').strip().lower(), None) is not None:
+            self._gravar_senhas(d)
+            return True
+        return False
+
+    def usuarios(self):
+        return [(a['usuario'], a['nome'], a['usuario'].lower() in self._senhas()) for a in self._linhas]
 
 
 if __name__ == '__main__':

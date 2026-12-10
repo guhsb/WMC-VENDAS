@@ -36,6 +36,9 @@ class Montador:
             if str(cliente.get('SITUACAO') or 'A').upper() == 'I':
                 erros.append('Cliente inativo.')
 
+        if cliente is not None and not (_int(pb.get('cpagto')) or cliente.get('CODCPAGTO')):
+            erros.append('Cliente sem condição de pagamento no cadastro — escolha a condição.')
+
         vendedor = _int(pb.get('vendedor'))
         if vendedor is None:
             erros.append('Falta o vendedor.')
@@ -43,7 +46,7 @@ class Montador:
         # resolve itens e agrupa por empresa
         por_empresa = {}
         for it in pb.get('itens', []):
-            r = self._resolver_item(it, uf, pb.get('empresa'))
+            r = self._resolver_item(it, uf, pb.get('empresa'), cliente, vendedor)
             if r['erro']:
                 erros.append(r['erro'])
                 continue
@@ -59,18 +62,18 @@ class Montador:
             vend_emp = vendedor
             avisos_emp = list(avisos)
             if vendedor is not None:
-                v2 = self.cat.vendedor_na_empresa(vendedor, emp)
+                v2 = self.cat.vendedor_na_empresa(vendedor, emp, uf)
                 if v2:
                     vend_emp = v2
                 else:
                     nome_emp = EMPRESAS.get(emp, f'empresa {emp}')
-                    avisos_emp.append(f'Vendedor sem cadastro em {nome_emp} — ajuste na tabela de vendedores.')
+                    avisos_emp.append(f'Vendedor sem cadastro em {nome_emp} — inclua na tabela "Vendedores por Empresa".')
             saida.append({
                 'origem': pb.get('origem'), 'vendedor': vend_emp,
                 'cliente': cod_cli, 'cliente_nome': (cliente or {}).get('NOME', '?'),
                 'uf': uf, 'empresa': emp, 'empresa_nome': EMPRESAS.get(emp, f'empresa {emp}'),
                 'cpagto': _int(pb.get('cpagto')) or (cliente or {}).get('CODCPAGTO'),
-                'portador': _int(pb.get('portador')) or (cliente or {}).get('CODPORTADOR'),
+                'portador': _int(pb.get('portador')) or 2,   # padrão BOLETO (não vem do cadastro)
                 'tipo': (pb.get('tipo') or 'V'), 'oc': pb.get('oc') or '', 'obs': pb.get('obs') or '',
                 'frete': pb.get('frete'), 'entrega': pb.get('entrega'),
                 'desconto': pb.get('desconto') or 0, 'rendimento': pb.get('rendimento', 1),
@@ -86,7 +89,21 @@ class Montador:
                           'erros': erros, 'dividido': False, 'total': 0})
         return saida
 
-    def _resolver_item(self, it, uf, empresa_forcada):
+    def _referencia(self, cod, prod, cliente, vendedor):
+        """Preço de referência do item, na mesma ordem da tela: promoção > lista do cliente > sistema.
+        Devolve (preço sugerido, piso para aviso, texto do piso). Piso None = não avisa (promoção)."""
+        promo = self.cat.promocao_do_item(cod, cliente, vendedor) if cliente else None
+        if promo:
+            return promo[1], None, ''
+        if cliente:
+            lista = self.cat.lista_do_cliente(cliente.get('CODCLIENTE'))
+            pl = self.cat.preco_na_lista(cod, lista)
+            if pl is not None:
+                return pl, pl, f'da lista {self.cat.nome_lista(lista)}'
+        pmin = _f(prod.get('PRECOMINIMO'))
+        return _f(prod.get('PRECOVENDA')) or pmin or 0, pmin, 'mínimo'
+
+    def _resolver_item(self, it, uf, empresa_forcada, cliente=None, vendedor=None):
         cod = str(it.get('produto') or '').strip()
         prod = self.cat.produto(cod)
         base = {'produto_cod': cod, 'erro': '', 'aviso': ''}
@@ -99,12 +116,12 @@ class Montador:
             return {**base, 'erro': f'Produto {cod}: quantidade inválida.'}
 
         preco = it.get('preco')
-        pmin = _f(prod.get('PRECOMINIMO'))
+        sugerido, piso, txt_piso = self._referencia(cod, prod, cliente, vendedor)
         if preco in (None, '', 0):
-            preco = _f(prod.get('PRECOVENDA')) or pmin or 0
+            preco = sugerido
         aviso = ''
-        if pmin and preco < pmin:
-            aviso = f'preço {preco:.2f} abaixo do mínimo {pmin:.2f}'
+        if piso and float(preco) < float(piso) - 0.005:
+            aviso = f'preço {float(preco):.2f} abaixo do {txt_piso} ({float(piso):.2f})'
         estoque = _f(prod.get('ESTOQUEATUAL'))
         if estoque is not None and qtde > estoque:
             aviso = (aviso + ' · ' if aviso else '') + f'estoque {estoque:.0f} menor que a quantidade {qtde:.0f}'

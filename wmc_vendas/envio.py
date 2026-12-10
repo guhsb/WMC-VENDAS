@@ -149,9 +149,9 @@ class Enviador:
             'obs': p.get('obs') or '', 'valipi': 0, 'status': 'E',
             'datahora': agora.strftime('%Y-%m-%d %H:%M'), 'horaped': agora.strftime('%H:%M'),
             'codvendedor': vend,
-            'codportador': int(p['portador']) if p.get('portador') not in (None, '') else 0,
+            'codportador': int(p['portador']) if p.get('portador') not in (None, '') else 2,  # padrão BOLETO
             'rendimento': 1 if p.get('rendimento', 1) else 0,
-            'chavefsda': '', 'freteporconta': -1 if frete in (None, '') else int(frete),
+            'chavefsda': '', 'freteporconta': 0 if frete in (None, '', -1) else int(frete),  # padrão 0 = Emitente
             'valflexpedido': 0, 'visitarota': 'F', 'valicmssubst': 0, 'nrodocumento': 0, 'nroserie': 0,
             'oc': p.get('oc') or '', 'comprador': '', 'requisitante': '',
             'codempresa': int(p['empresa']) if p.get('empresa') else 0,

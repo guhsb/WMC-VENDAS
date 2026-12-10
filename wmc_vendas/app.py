@@ -75,6 +75,25 @@ def real(v):
     return 'R$ ' + f'{v:,.2f}'.replace(',', '§').replace('.', ',').replace('§', '.')
 
 
+PADRAO_PORTADOR = '2'   # BOLETO
+PADRAO_FRETE = 0        # 0 - Emitente (CIF)
+
+
+def _qtde(txt):
+    """'10' -> 10 ; '2,5' -> 2.5 ; vazio/0 -> None."""
+    try:
+        v = float((txt or '').strip().replace(',', '.'))
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def fmt_qtde(v):
+    """Inteiro sem casas (10); com decimais só se tiver (2,5)."""
+    v = float(v or 0)
+    return f'{v:.0f}' if v.is_integer() else f'{v:.3f}'.rstrip('0').replace('.', ',')
+
+
 def _f(v):
     try:
         return float(v)
@@ -207,19 +226,19 @@ class Janela(QtWidgets.QMainWindow):
 
         # mesmos campos do cabeçalho do pedido no app de celular
         self.cb_cpagto = QtWidgets.QComboBox(); self.cb_cpagto.setMinimumWidth(200)
-        self.cb_cpagto.addItem('— do cadastro do cliente —', None)
+        self.cb_cpagto.addItem('— escolha a condição —', None)   # o cliente escolhido preenche sozinho
         for cod, desc in sorted(self.cat.cpagtos.items(), key=lambda kv: kv[1]):
             self.cb_cpagto.addItem(desc, cod)
 
         self.cb_portador = QtWidgets.QComboBox(); self.cb_portador.setMinimumWidth(170)
-        self.cb_portador.addItem('— do cadastro do cliente —', None)
         for cod, desc in sorted((self.cat.portadores or {}).items(), key=lambda kv: kv[1]):
             self.cb_portador.addItem(desc, cod)
 
         self.cb_frete = QtWidgets.QComboBox()
-        self.cb_frete.addItem('— do cadastro do cliente —', None)   # igual ao celular (-1)
         for cod, desc in FRETE.items():
             self.cb_frete.addItem(desc, cod)
+        self._por_dado(self.cb_frete, PADRAO_FRETE)          # padrão: 0 - Emitente (quem quiser troca)
+        self._por_dado(self.cb_portador, PADRAO_PORTADOR)    # padrão: BOLETO (quem quiser troca)
 
         # Pontuação do app: 100% = normal; 0% = vira NFC-e
         self.cb_pontuacao = QtWidgets.QComboBox()
@@ -303,12 +322,14 @@ class Janela(QtWidgets.QMainWindow):
         self._completer(self.ed_prod, self._lista_produtos())
         self.ed_prod.textChanged.connect(self._previa_produto)
         self.ed_prod.returnPressed.connect(self._add_item)
-        self.sp_qtde = QtWidgets.QDoubleSpinBox(); self.sp_qtde.setRange(0.01, 999999); self.sp_qtde.setValue(1); self.sp_qtde.setMaximumWidth(110)
+        self.ed_qtde = QtWidgets.QLineEdit(); self.ed_qtde.setPlaceholderText('Qtde'); self.ed_qtde.setMaximumWidth(110)
+        self.ed_qtde.setValidator(QtGui.QRegularExpressionValidator(QtCore.QRegularExpression(r'^\d{0,7}([.,]\d{0,3})?$')))
+        self.ed_qtde.returnPressed.connect(self._add_item)
         self.sp_preco = QtWidgets.QDoubleSpinBox(); self.sp_preco.setRange(0, 9999999); self.sp_preco.setDecimals(2)
         self.sp_preco.setPrefix('R$ '); self.sp_preco.setMaximumWidth(150)
         bt = QtWidgets.QPushButton('＋ Adicionar'); bt.clicked.connect(self._add_item)
         linha.addWidget(self._campo('Produto', self.ed_prod), 1)
-        linha.addWidget(self._campo('Quantidade', self.sp_qtde))
+        linha.addWidget(self._campo('Quantidade', self.ed_qtde))
         linha.addWidget(self._campo('Preço (0 = tabela)', self.sp_preco))
         wbt = QtWidgets.QWidget(); vbt = QtWidgets.QVBoxLayout(wbt); vbt.setContentsMargins(0, 0, 0, 0); vbt.setSpacing(3)
         vbt.addWidget(QtWidgets.QLabel('')); vbt.addWidget(bt)
@@ -414,9 +435,7 @@ class Janela(QtWidgets.QMainWindow):
         cp = str((cli or {}).get('CODCPAGTO') or '')
         i = self.cb_cpagto.findData(cp) if cp else -1
         self.cb_cpagto.setCurrentIndex(i if i >= 0 else 0)
-        po = str((cli or {}).get('CODPORTADOR') or '')
-        j = self.cb_portador.findData(po) if po else -1
-        self.cb_portador.setCurrentIndex(j if j >= 0 else 0)
+        # portador NÃO vem do cadastro: fica BOLETO (ou o que a pessoa escolheu)
 
     def _sugerir_lista(self, cod_cliente):
         """Descobre (automático) a lista do cliente e mostra qual é — sem escolher."""
@@ -480,6 +499,10 @@ class Janela(QtWidgets.QMainWindow):
         if prod is None:
             QtWidgets.QMessageBox.warning(self, 'Produto', f'Produto "{cod}" não encontrado.')
             return
+        qtde = _qtde(self.ed_qtde.text())
+        if not qtde:
+            QtWidgets.QMessageBox.warning(self, 'Quantidade', 'Digite a quantidade.')
+            self.ed_qtde.setFocus(); return
         preco_digitado = self.sp_preco.value()
         # automático: se você digitou vale; senão promoção > lista > preço de venda do sistema
         if preco_digitado:
@@ -488,10 +511,10 @@ class Janela(QtWidgets.QMainWindow):
             preco, txt_l, promo_maior = self._preco_auto(cod, prod)
         self.itens.append({'cod': cod, 'desc': prod.get('PRODUTO'), 'ncm': prod.get('COD_NCM'),
                            'grupo': prod.get('CODGRUPO'), 'familia': prod.get('CODFAMILIA'),
-                           'qtde': self.sp_qtde.value(), 'preco': preco, 'lista_txt': txt_l,
+                           'qtde': qtde, 'preco': preco, 'lista_txt': txt_l,
                            'promo_maior': promo_maior,
                            'pmin': _f(prod.get('PRECOMINIMO')), 'estoque': _f(prod.get('ESTOQUEATUAL'))})
-        self.ed_prod.clear(); self.sp_qtde.setValue(1); self.sp_preco.setValue(0)
+        self.ed_prod.clear(); self.ed_qtde.clear(); self.sp_preco.setValue(0)
         self.previa.setVisible(False); self.ed_prod.setFocus()
         self._reavaliar()
 
@@ -548,9 +571,8 @@ class Janela(QtWidgets.QMainWindow):
         # depois do cliente (que sugere cpagto/portador), aplica o que estava salvo
         if bruto.get('cpagto') not in (None, ''):
             self._por_dado(self.cb_cpagto, bruto.get('cpagto'))
-        if bruto.get('portador') not in (None, ''):
-            self._por_dado(self.cb_portador, bruto.get('portador'))
-        self._por_dado(self.cb_frete, bruto.get('frete'))
+        self._por_dado(self.cb_portador, bruto.get('portador') if bruto.get('portador') not in (None, '') else PADRAO_PORTADOR)
+        self._por_dado(self.cb_frete, bruto.get('frete') if bruto.get('frete') not in (None, '', -1) else PADRAO_FRETE)
         self._por_dado(self.cb_pontuacao, bruto.get('rendimento', 1))
         d = QtCore.QDate.fromString(str(bruto.get('entrega') or ''), 'yyyy-MM-dd')
         hoje = QtCore.QDate.currentDate()
@@ -575,8 +597,9 @@ class Janela(QtWidgets.QMainWindow):
         if not pedidos_montados:
             QtWidgets.QMessageBox.information(self, 'Conferir', 'Não há nada para conferir.')
             return
-        DialogConferencia(pedidos_montados, self, catalogo=self.cat,
-                          pode_enviar=(self.modo == 'pedido')).exec()
+        dlg = DialogConferencia(pedidos_montados, self, catalogo=self.cat,
+                                pode_enviar=(self.modo == 'pedido'))
+        dlg.exec()
         # pedido que veio de um orçamento: enviado tudo -> marca o orçamento como "virou pedido"
         num = getattr(self, '_orc_numero', None)
         if self.modo == 'pedido' and num:
@@ -584,6 +607,10 @@ class Janela(QtWidgets.QMainWindow):
             if ok and all(p.get('enviado') for p in ok):
                 orc_mod.marcar_virou_pedido(num, [p['enviado'] for p in ok])
                 self._orc_numero = None
+        # enviou tudo: fecha a tela do pedido para não mandar de novo sem querer
+        if self.modo == 'pedido' and dlg.tudo_enviado:
+            self._enviado = True
+            self.close()
 
     def _conferir_atual(self):
         cod = self._codigo(self.ed_cliente.text())
@@ -687,7 +714,7 @@ class Janela(QtWidgets.QMainWindow):
         emp_txt = texto_emp + (('  ·  ⚠ ' + ' · '.join(extra)) if extra else '')
         preco_txt = real(it['preco']) if it['preco'] else '— digite —'
         vals = [it['cod'], str(it['desc'] or '')[:46], it['categoria'],
-                f"{it['qtde']:g}", preco_txt, it.get('lista_txt', ''), real(total), emp_txt]
+                fmt_qtde(it['qtde']), preco_txt, it.get('lista_txt', ''), real(total), emp_txt]
         for c, val in enumerate(vals):
             cel = QtWidgets.QTableWidgetItem(val)
             if divergente:
@@ -723,7 +750,7 @@ class Janela(QtWidgets.QMainWindow):
         desc = self.sp_desc.value() if hasattr(self, 'sp_desc') else 0
         t = bruto * (1 - desc / 100.0)
         self.lbl_itens.setText(f'{n} ' + ('item' if n == 1 else 'itens'))
-        self.lbl_qtde.setText(f'Qtde {q:g}')
+        self.lbl_qtde.setText(f'Qtde {fmt_qtde(q)}')
         if desc:
             self.lbl_total.setText(f'{real(t)}  (−{desc:g}%)')
         else:
@@ -736,6 +763,7 @@ class DialogConferencia(QtWidgets.QDialog):
         super().__init__(pai)
         self.pedidos = pedidos
         self.cat = catalogo
+        self.tudo_enviado = False
         self.setWindowTitle('Conferência dos pedidos')
         self.resize(820, 720)
         self.setStyleSheet(QSS)
@@ -762,7 +790,11 @@ class DialogConferencia(QtWidgets.QDialog):
         v.addWidget(topo)
 
         scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        inner = QtWidgets.QWidget(); il = QtWidgets.QVBoxLayout(inner); il.setContentsMargins(0, 0, 0, 0); il.setSpacing(10)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet('QScrollArea{background:#eef2f7;border:0}')
+        scroll.viewport().setStyleSheet('background:#eef2f7')   # Windows no modo escuro deixava preto
+        inner = QtWidgets.QWidget(); inner.setObjectName('fundo')
+        il = QtWidgets.QVBoxLayout(inner); il.setContentsMargins(0, 0, 4, 0); il.setSpacing(10)
         for i, p in enumerate(pedidos, 1):
             il.addWidget(self._card(i, p))
         il.addStretch(); scroll.setWidget(inner); v.addWidget(scroll, 1)
@@ -814,8 +846,18 @@ class DialogConferencia(QtWidgets.QDialog):
             self.b_enviar.setText(f'📤 Reenviar os que falharam ({len(faltam)})' if faltam else '✓ Enviados')
             self.b_enviar.setEnabled(bool(faltam))
         texto = '\n'.join(res_ok + res_erro)
-        caixa = QtWidgets.QMessageBox.warning if res_erro else QtWidgets.QMessageBox.information
-        caixa(self, 'Resultado do envio', f'{len(res_ok)} enviado(s), {len(res_erro)} com falha.\n\n{texto}')
+        faltam = [p for p in self.pedidos if not p['erros'] and not p.get('enviado')]
+        if not faltam:
+            self.tudo_enviado = True
+            QtWidgets.QMessageBox.information(
+                self, 'Resultado do envio',
+                f'{len(res_ok)} pedido(s) enviado(s) ao WMC.\n\n{texto}\n\n'
+                'A tela do pedido vai fechar para não enviar de novo sem querer.')
+            self.accept()
+            return
+        QtWidgets.QMessageBox.warning(self, 'Resultado do envio',
+                                      f'{len(res_ok)} enviado(s), {len(res_erro)} com falha.\n\n{texto}\n\n'
+                                      'Use "Reenviar os que falharam" para tentar de novo só esses.')
 
     def _card(self, i, p):
         card = QtWidgets.QFrame(); card.setProperty('class', 'card')
@@ -834,15 +876,19 @@ class DialogConferencia(QtWidgets.QDialog):
         emp = QtWidgets.QLabel(f"➜ <b>{p['empresa_nome']}</b> &nbsp;·&nbsp; total <b>{real(p['total'])}</b>")
         emp.setStyleSheet('background:#f6f8fc;border:1px solid #e1e7ef;border-radius:8px;padding:6px 10px')
         c.addWidget(emp)
-        linhas = []
+        # um rótulo por item (um rótulo grande com quebra de linha calculava a altura errada
+        # e o texto passava por cima do cartão de baixo)
         for it in p['itens']:
-            av = f" &nbsp;<span style='color:#9a5a06'>⚠ {it['aviso']}</span>" if it.get('aviso') else ''
-            linhas.append(f"• {it['produto_cod']} &nbsp;{str(it.get('descricao',''))[:38]} &nbsp;—&nbsp; "
-                          f"{it['qtde']:g} × {real(it['preco'])} = <b>{real(it['qtde']*it['preco'])}</b>"
-                          f" &nbsp;<span style='color:#7b879e'>[{it.get('categoria','')}]</span>{av}")
-        if linhas:
-            itens = QtWidgets.QLabel('<br>'.join(linhas)); itens.setWordWrap(True)
-            itens.setStyleSheet('font-size:12.5px'); c.addWidget(itens)
+            txt = (f"• <b>{it['produto_cod']}</b> &nbsp;{str(it.get('descricao',''))[:45]} &nbsp;—&nbsp; "
+                   f"{fmt_qtde(it['qtde'])} × {real(it['preco'])} = <b>{real(it['qtde']*it['preco'])}</b>"
+                   f" &nbsp;<span style='color:#7b879e'>[{it.get('categoria','')}]</span>")
+            lb = QtWidgets.QLabel(txt); lb.setStyleSheet('font-size:12.5px')
+            c.addWidget(lb)
+            if it.get('aviso'):
+                av = QtWidgets.QLabel(f"⚠ {it['aviso']}"); av.setWordWrap(True)
+                av.setStyleSheet('color:#9a5a06;font-size:12px;padding-left:14px')
+                av.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Minimum)
+                c.addWidget(av)
         for a in p['avisos']:
             al = QtWidgets.QLabel(f'⚠ {a}'); al.setWordWrap(True)
             al.setStyleSheet('background:#FFF6E0;border:1px solid #E3B341;border-radius:8px;padding:5px 9px;color:#8a6400;font-size:12px')
@@ -1103,6 +1149,42 @@ class TelaConsulta(QtWidgets.QMainWindow):
         self._preencher([l for l in self._linhas if any(t in str(x).lower() for x in l)])
 
 
+class DialogTrocarSenha(QtWidgets.QDialog):
+    """A própria pessoa troca a senha (atual + nova 2x). convite=True: aberto após login com senha padrão."""
+    def __init__(self, acessos, usuario, convite=False, pai=None):
+        super().__init__(pai)
+        self.acessos, self.usuario = acessos, usuario
+        self.setWindowTitle('Trocar minha senha'); self.setStyleSheet(QSS); self.setMinimumWidth(380)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(22, 20, 22, 20); v.setSpacing(10)
+        t = QtWidgets.QLabel('🔑 Trocar minha senha'); t.setStyleSheet(f'color:{MARINHO};font-size:16px;font-weight:800')
+        v.addWidget(t)
+        if convite:
+            c = QtWidgets.QLabel('Você ainda está com a senha padrão. Para ninguém entrar no seu nome, troque agora.')
+            c.setWordWrap(True); c.setStyleSheet('color:#8a6400;background:#FFF6E0;border:1px solid #E3B341;'
+                                                 'border-radius:8px;padding:6px 9px')
+            v.addWidget(c)
+        self.ed_atual, self.ed_nova, self.ed_conf = (QtWidgets.QLineEdit() for _ in range(3))
+        for ed, ph in ((self.ed_atual, 'Senha atual'), (self.ed_nova, 'Senha nova (mínimo 6 caracteres)'),
+                       (self.ed_conf, 'Repita a senha nova')):
+            ed.setPlaceholderText(ph); ed.setEchoMode(QtWidgets.QLineEdit.Password); v.addWidget(ed)
+        self.ed_conf.returnPressed.connect(self._salvar)
+        self.erro = QtWidgets.QLabel(''); self.erro.setStyleSheet('color:#b91c1c;font-size:12px'); v.addWidget(self.erro)
+        rod = QtWidgets.QHBoxLayout(); rod.addStretch()
+        b0 = QtWidgets.QPushButton('Agora não' if convite else 'Cancelar'); b0.setObjectName('sec'); b0.clicked.connect(self.reject)
+        b1 = QtWidgets.QPushButton('Salvar'); b1.clicked.connect(self._salvar)
+        rod.addWidget(b0); rod.addWidget(b1); v.addLayout(rod)
+        self.ed_atual.setFocus()
+
+    def _salvar(self):
+        if self.ed_nova.text() != self.ed_conf.text():
+            self.erro.setText('A senha nova e a repetição não são iguais.'); return
+        motivo = self.acessos.trocar_senha(self.usuario, self.ed_atual.text(), self.ed_nova.text())
+        if motivo:
+            self.erro.setText(motivo); return
+        QtWidgets.QMessageBox.information(self, 'Senha trocada', 'Pronto! Da próxima vez, entre com a senha nova.')
+        self.accept()
+
+
 class DialogLogin(QtWidgets.QDialog):
     """Tela de login: usuário e senha. Devolve o perfil via self.perfil."""
     def __init__(self, acessos, pai=None):
@@ -1133,13 +1215,15 @@ class DialogLogin(QtWidgets.QDialog):
             self.erro.setText('Usuário ou senha inválidos.')
             return
         self.perfil = p
+        self.senha_padrao = self.acessos.senha_padrao(self.ed_user.text(), self.ed_pass.text())
         self.accept()
 
 
 class TelaMenu(QtWidgets.QMainWindow):
     """Tela inicial com os módulos, igual ao menu do app do celular."""
-    def __init__(self, perfil=None):
+    def __init__(self, perfil=None, acessos=None):
         super().__init__()
+        self.acessos = acessos
         self.cat = Catalogo()
         self.regras = Regras()
         self.perfil = perfil
@@ -1163,7 +1247,18 @@ class TelaMenu(QtWidgets.QMainWindow):
         if self.perfil:
             quem = QtWidgets.QLabel(f"👤 {self.perfil.nome}"
                                     f"{'  ·  todos os vendedores' if self.perfil.todos else ''}")
-            quem.setStyleSheet(f'color:{MARINHO};font-weight:700'); h.addWidget(quem)
+            quem.setStyleSheet(f'color:{MARINHO};font-weight:700')
+            cq = QtWidgets.QVBoxLayout(); cq.setSpacing(4); cq.addWidget(quem, 0, QtCore.Qt.AlignRight)
+            if self.acessos:
+                lk = QtWidgets.QHBoxLayout(); lk.addStretch()
+                if self.perfil.todos:
+                    br = QtWidgets.QPushButton('Redefinir senha de alguém'); br.setObjectName('sec')
+                    br.setStyleSheet('padding:5px 10px;font-size:12px'); br.clicked.connect(self._redefinir_senha)
+                    lk.addWidget(br)
+                bt = QtWidgets.QPushButton('🔑 Trocar minha senha'); bt.setObjectName('sec')
+                bt.setStyleSheet('padding:5px 10px;font-size:12px'); bt.clicked.connect(self._trocar_senha)
+                lk.addWidget(bt); cq.addLayout(lk)
+            h.addLayout(cq)
         v.addWidget(faixa)
 
         # vendedor padrão
@@ -1198,6 +1293,27 @@ class TelaMenu(QtWidgets.QMainWindow):
             self._t_controle.stop()
             aviso_bloqueio(motivo, self)
             QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+
+    def _trocar_senha(self, convite=False):
+        DialogTrocarSenha(self.acessos, self.perfil.usuario, convite, self).exec()
+
+    def _redefinir_senha(self):
+        trocadas = [(u, n) for u, n, t in self.acessos.usuarios() if t]
+        if not trocadas:
+            QtWidgets.QMessageBox.information(self, 'Redefinir senha',
+                'Ninguém trocou a senha ainda — todos usam a senha da planilha Acessos.xlsx.')
+            return
+        itens = [f'{u} — {n}' for u, n in trocadas]
+        esc, ok = QtWidgets.QInputDialog.getItem(self, 'Redefinir senha',
+            'Quem esqueceu a senha?\n(volta para a senha da planilha Acessos.xlsx)', itens, 0, False)
+        if not ok:
+            return
+        u = esc.split(' — ', 1)[0]
+        if QtWidgets.QMessageBox.question(self, 'Redefinir senha',
+                f'Voltar {u} para a senha da planilha?') == QtWidgets.QMessageBox.Yes:
+            self.acessos.redefinir_senha(u)
+            QtWidgets.QMessageBox.information(self, 'Redefinir senha',
+                f'Pronto. {u} entra de novo com a senha da planilha e pode trocar depois.')
 
     @staticmethod
     def _data_dados():
@@ -1326,6 +1442,15 @@ def aviso_bloqueio(motivo, pai=None):
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(QtGui.QIcon(LOGO) if os.path.exists(LOGO) else QtGui.QIcon())
+    # botões das caixas em português (Sim/Não/Cancelar) e visual claro mesmo com Windows escuro
+    tr = QtCore.QTranslator(app)
+    if tr.load('qtbase_pt_BR', QtCore.QLibraryInfo.path(QtCore.QLibraryInfo.TranslationsPath)):
+        app.installTranslator(tr)
+    app._tradutor = tr
+    try:
+        app.styleHints().setColorScheme(QtCore.Qt.ColorScheme.Light)
+    except Exception:
+        pass
     controle.conferir(forcar=True)          # interruptor remoto (controle.json no GitHub)
     motivo = controle.estado()
     if motivo:
@@ -1341,7 +1466,9 @@ def main():
         if motivo:
             aviso_bloqueio(motivo); return
     # sem planilha de acessos ainda: entra sem restrição (configure acessos/Acessos.xlsx)
-    m = TelaMenu(perfil); m.show()
+    m = TelaMenu(perfil, acessos if perfil else None); m.show()
+    if perfil and getattr(login, 'senha_padrao', False):
+        QtCore.QTimer.singleShot(300, lambda: m._trocar_senha(convite=True))
     sys.exit(app.exec())
 
 

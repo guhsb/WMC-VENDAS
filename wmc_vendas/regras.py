@@ -112,9 +112,9 @@ class Regras:
 
         if quem == 'FILIAL':
             emp = self.uf_empresa.get(uf, self.matriz)
-        else:  # FREEDOM = matriz, com lembrete de ICMS
+        else:  # FREEDOM = matriz (empresa 2) — o normal, sem aviso.
+            # CB Freedom (4) e Cable Box (1) NUNCA entram sozinhas: só quando escolhidas no topo.
             emp = self.matriz
-            aviso = 'Lançado pela matriz (CB Freedom) — conferir ICMS.'
         return {'empresa': emp, 'categoria': categoria, 'quem': quem, 'aviso': aviso}
 
 
