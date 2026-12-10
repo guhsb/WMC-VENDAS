@@ -13,7 +13,7 @@ Descoberto em 10/12/2026 capturando o envio real do celular (testes/captura/pedi
 import json
 import os
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 
@@ -111,11 +111,25 @@ class Enviador:
         except Exception:
             ids = {}
         n = int(ids.get(str(codvendedor), ID_INICIAL - 1)) + 1
-        for _ in range(200):
-            if self.numero_oficial(n, codvendedor) is None:
-                return n
-            n += 1
-        raise ErroEnvio('Não achei número livre para o pedido (faixa do PC).')
+        if self.numero_oficial(n, codvendedor) is None:
+            return n
+        # ocupado (outro PC já usou): salta 1, 2, 4, 8... até achar livre e volta ao 1º livre
+        ocupado, passo = n, 1
+        while True:
+            cand = ocupado + passo
+            if self.numero_oficial(cand, codvendedor) is None:
+                livre = cand
+                break
+            ocupado, passo = cand, passo * 2
+            if passo > 2 ** 20:
+                raise ErroEnvio('Não achei número livre para o pedido.')
+        while livre - ocupado > 1:
+            meio = (ocupado + livre) // 2
+            if self.numero_oficial(meio, codvendedor) is None:
+                livre = meio
+            else:
+                ocupado = meio
+        return livre
 
     def _gravar_id(self, codvendedor, n):
         arq = self._arq_ids()
@@ -202,17 +216,75 @@ class Enviador:
             raise ErroEnvio('Pedido sem itens.')
         vend = int(p['vendedor'])
         serial = self.autorizar(vend)
+        # tentativa anterior sem resposta (queda de rede)? confere se entrou antes de mandar de novo
+        ja = self._ja_entrou(p, vend)
+        if ja:
+            return ja
         id_local = self.proximo_id(vend)
         linhas = self.montar_pacote(p, id_local)
         corpo = 'HTTP_JSON=' + urllib.parse.quote_plus(json_android(linhas), encoding='iso-8859-1')
-        resp = self._post(f'exportar.php?imei=&serial={serial}', corpo.encode('ascii'),
-                          'application/x-www-form-urlencoded')
+        self._pendente(p, vend, id_local)        # anota ANTES: se a resposta se perder, sabemos qual conferir
+        try:
+            resp = self._post(f'exportar.php?imei=&serial={serial}', corpo.encode('ascii'),
+                              'application/x-www-form-urlencoded')
+        except Exception as e:
+            self._log(vend, id_local, linhas, f'SEM RESPOSTA: {e}')
+            try:
+                nro = self.numero_oficial(id_local, vend)
+            except Exception:
+                nro = None
+            if nro:
+                self._gravar_id(vend, id_local); self._pendente(p, vend, None)
+                return {'id': id_local, 'nropedido': nro, 'vendedor': vend}
+            raise ErroEnvio('Sem resposta do WMC (internet/servidor). O pedido PODE ter entrado: clique em '
+                            '"Reenviar" — o programa confere antes e não manda duas vezes.')
         self._log(vend, id_local, linhas, resp)
         if 'importado com sucesso' not in resp:
+            self._pendente(p, vend, None)
             raise ErroEnvio('O WMC recusou: ' + resp.strip()[:300])
         self._gravar_id(vend, id_local)
+        self._pendente(p, vend, None)
         nro = self.numero_oficial(id_local, vend)
         return {'id': id_local, 'nropedido': nro, 'vendedor': vend}
+
+    # ------------------------------------------------------------ envios sem resposta
+    # pendentes.json: {assinatura do pedido: {'vend', 'id', 'quando'}} — vale 2 dias.
+    @staticmethod
+    def _assinatura(p, vend):
+        itens = sorted((str(i['produto_cod']), round(float(i['qtde']), 3), round(float(i['preco']), 2))
+                       for i in p.get('itens', []))
+        return f"{vend}|{p.get('cliente')}|{p.get('empresa')}|{itens}"
+
+    def _arq_pend(self):
+        os.makedirs(PASTA_APP, exist_ok=True)
+        return os.path.join(PASTA_APP, 'pendentes.json')
+
+    def _pendentes(self):
+        try:
+            d = json.load(open(self._arq_pend(), encoding='utf-8'))
+        except Exception:
+            return {}
+        limite = (datetime.now() - timedelta(days=2)).isoformat()
+        return {k: v for k, v in d.items() if v.get('quando', '') >= limite}
+
+    def _pendente(self, p, vend, id_local):
+        d = self._pendentes(); k = self._assinatura(p, vend)
+        if id_local is None:
+            d.pop(k, None)
+        else:
+            d[k] = {'vend': vend, 'id': id_local, 'quando': datetime.now().isoformat()}
+        json.dump(d, open(self._arq_pend(), 'w', encoding='utf-8'))
+
+    def _ja_entrou(self, p, vend):
+        reg = self._pendentes().get(self._assinatura(p, vend))
+        if not reg:
+            return None
+        nro = self.numero_oficial(reg['id'], vend)   # erro de rede aqui -> sobe (não arrisca duplicar)
+        self._pendente(p, vend, None)
+        if nro:
+            self._gravar_id(vend, reg['id'])
+            return {'id': reg['id'], 'nropedido': nro, 'vendedor': vend, 'ja_tinha_entrado': True}
+        return None
 
     def _log(self, vend, id_local, linhas, resp):
         try:

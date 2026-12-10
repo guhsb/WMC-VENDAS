@@ -96,7 +96,11 @@ class LojaNuvem:
         return conteudo, sha
 
     def ler_cache(self):
+        """Cópia para entrar sem internet: só vale por 3 dias (quem foi removido não entra para sempre)."""
+        import time
         from . import nuvem
+        if time.time() - os.path.getmtime(self.CACHE) > 3 * 86400:
+            raise ErroAcesso('Sem internet há mais de 3 dias: conecte para entrar.')
         with open(self.CACHE, 'rb') as f:
             return nuvem.decifrar(f.read())
 

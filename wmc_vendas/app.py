@@ -871,7 +871,9 @@ class DialogConferencia(QtWidgets.QDialog):
             try:
                 r = env.enviar(p)
                 p['enviado'] = r['nropedido'] or f"{r['vendedor']}-{r['id']}"
-                res_ok.append(f"✓ Cliente {p['cliente']} · {p['empresa_nome']} · {real(p['total'])} → pedido {p['enviado']}")
+                res_ok.append(f"✓ Cliente {p['cliente']} · {p['empresa_nome']} · {real(p['total'])} → pedido {p['enviado']}"
+                              + (' (já tinha entrado na tentativa anterior — não foi enviado de novo)'
+                                 if r.get('ja_tinha_entrado') else ''))
             except ErroEnvio as e:
                 res_erro.append(f"✗ Cliente {p['cliente']} · {p['empresa_nome']}: {e}")
             except Exception as e:  # rede, servidor fora etc.
@@ -1623,10 +1625,11 @@ class TelaMenu(QtWidgets.QMainWindow):
         try:
             txt = open(cam, encoding='utf-8').read().strip()
             from datetime import datetime
-            idade = (datetime.now() - datetime.strptime(txt, '%d/%m/%Y %H:%M')).days
+            horas = (datetime.now() - datetime.strptime(txt, '%d/%m/%Y %H:%M')).total_seconds() / 3600
         except Exception:
             return 'data dos dados desconhecida'
-        return f'⚠ dados desatualizados ({txt})' if idade >= 2 else f'dados de {txt}'
+        # o robô atualiza 7h e 12h: mais de 26 h sem atualizar = algo falhou
+        return f'⚠ dados desatualizados ({txt})' if horas > 26 else f'dados de {txt}'
 
     def _modulo(self, emoji, titulo, desc, cb):
         b = QtWidgets.QPushButton()
