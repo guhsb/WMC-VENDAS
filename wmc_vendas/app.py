@@ -1,0 +1,1349 @@
+# -*- coding: utf-8 -*-
+"""Janela de lançamento de pedidos — visual Freedom, clara e dinâmica.
+
+Escolhe Empresa, Cliente, Tipo e Vendedor e vai adicionando itens. Ao digitar o código
+(ou nome) do produto, mostra na hora a prévia: nome, preço de tabela, estoque, categoria
+e por qual empresa aquele produto deveria sair (pela UF do cliente + tabela de regras).
+Se a empresa certa for diferente da escolhida — e a escolhida for Freedom matriz ou filial —
+o item fica amarelo e aparece o aviso com a empresa e o vendedor certo da filial.
+Cable Box e CB Freedom não geram aviso. Nada é enviado ao WMC aqui (só conferência).
+"""
+import os
+import sys
+import tempfile
+import webbrowser
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from .acessos import Acessos
+from .catalogo import Catalogo
+from .colunas import EMPRESAS, EMPRESAS_AUTO, FRETE, MATRIZ, TIPOS
+from .montar import Montador
+from . import controle
+from . import espelho as espelho_mod
+from . import orcamentos as orc_mod
+from .planilha import ler as ler_excel
+from .regras import Regras
+from .versao import VERSAO
+from .relatorio import gerar as gerar_conferencia
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+MARINHO, ROSA, VERDE, LARANJA = '#0F1B3D', '#E0457F', '#0E9F6E', '#D97706'
+AMARELO, AMARELO_BORDA = '#FFF6E0', '#E3B341'
+LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'recursos', 'logo.png')
+
+QSS = f"""
+* {{ font-family:'Segoe UI','Roboto',sans-serif; font-size:13px; color:{MARINHO}; }}
+QWidget#fundo {{ background:#eef2f7; }}
+QDialog {{ background:#eef2f7; }}
+QListWidget {{ background:#fff; border:1px solid #cdd6e4; border-radius:10px; color:{MARINHO}; font-size:14px; outline:0; }}
+QListWidget::item {{ padding:9px 10px; border-bottom:1px solid #eef2f7; color:{MARINHO}; }}
+QListWidget::item:alternate {{ background:#f6f8fc; }}
+QListWidget::item:selected {{ background:rgba(224,69,127,.14); color:{MARINHO}; }}
+QListWidget::item:hover {{ background:#f0f3f9; }}
+QListWidget::indicator {{ width:19px; height:19px; }}
+QListWidget::indicator:unchecked {{ border:2px solid #cdd6e4; border-radius:5px; background:#fff; }}
+QListWidget::indicator:checked {{ border:2px solid {ROSA}; border-radius:5px; background:{ROSA}; }}
+QScrollBar:vertical {{ background:#eef2f7; width:12px; margin:0; border-radius:6px; }}
+QScrollBar::handle:vertical {{ background:#cdd6e4; border-radius:6px; min-height:30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
+QFrame.card {{ background:#fff; border:1px solid #e1e7ef; border-radius:14px; }}
+QLabel.rot {{ color:#7b879e; font-weight:700; font-size:11px; }}
+QLabel.sec {{ color:{MARINHO}; font-weight:800; font-size:14px; }}
+QLineEdit, QComboBox, QDoubleSpinBox {{ background:#fff; border:1px solid #cdd6e4; border-radius:9px; padding:8px 10px; font-size:14px; }}
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{ border:2px solid {ROSA}; padding:7px 9px; }}
+QComboBox::drop-down {{ border:0; width:22px; }}
+QComboBox QAbstractItemView {{ background:#fff; selection-background-color:{ROSA}; selection-color:#fff; }}
+QPushButton {{ background:{ROSA}; color:#fff; border:0; border-radius:10px; padding:10px 16px; font-weight:800; font-size:14px; }}
+QPushButton:hover {{ background:#c93c71; }}
+QPushButton#sec {{ background:#fff; color:{MARINHO}; border:1px solid #cdd6e4; }}
+QPushButton#sec:hover {{ background:#f6f8fc; }}
+QHeaderView::section {{ background:{MARINHO}; color:#fff; padding:8px; border:0; font-weight:700; }}
+QTableWidget {{ background:#fff; border:0; gridline-color:#eef2f7; }}
+QTableWidget::item {{ padding:4px; }}
+#faixa {{ background:#fff; border:1px solid #e1e7ef; border-radius:14px; }}
+#totbar {{ background:{MARINHO}; border-radius:14px; }}
+#totbar QLabel {{ color:#fff; }}
+#previa {{ background:#f6f8fc; border:1px dashed #cdd6e4; border-radius:10px; }}
+#avisobox {{ background:{AMARELO}; border:1px solid {AMARELO_BORDA}; border-radius:12px; }}
+#avisobox QLabel {{ color:#8a6400; }}
+"""
+
+
+def real(v):
+    return 'R$ ' + f'{v:,.2f}'.replace(',', '§').replace('.', ',').replace('§', '.')
+
+
+def _f(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def chip(texto, cor_fundo, cor_texto):
+    l = QtWidgets.QLabel(texto)
+    l.setStyleSheet(f'background:{cor_fundo};color:{cor_texto};border-radius:999px;'
+                    f'padding:6px 12px;font-weight:700;font-size:12.5px')
+    return l
+
+
+def popular_vendedores(combo, cat, perfil, texto_vazio='— escolher vendedor —'):
+    """Enche o combo de vendedores respeitando o perfil (todos ou só os permitidos)."""
+    combo.clear()
+    combo.addItem(texto_vazio, None)
+    for cod, vd in sorted(cat.vendedores.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+        if perfil is None or perfil.pode_vendedor(cod):
+            combo.addItem(f"{vd.get('NOME')} ({cod})", int(cod))
+
+
+class Janela(QtWidgets.QMainWindow):
+    def __init__(self, catalogo=None, regras=None, vendedor_padrao=None, modo='pedido', perfil=None, pai=None):
+        super().__init__(pai)
+        self.cat = catalogo or Catalogo()
+        self.regras = regras or Regras()
+        self.perfil = perfil
+        self.montador = Montador(self.cat, self.regras)
+        self.modo = modo  # 'pedido' ou 'orcamento'
+        self.itens = []
+        titulo = 'Orçamento' if modo == 'orcamento' else 'Pedidos'
+        self.setWindowTitle(f'WMC Vendas — {titulo} (Freedom)')
+        self.resize(1040, 760)
+        self.setStyleSheet(QSS)
+        self._montar()
+        if vendedor_padrao is not None:
+            idx = self.cb_vendedor.findData(int(vendedor_padrao))
+            if idx >= 0:
+                self.cb_vendedor.setCurrentIndex(idx)
+        self._reavaliar()
+
+    # --------------------------------------------------------------- widgets
+    def _montar(self):
+        central = QtWidgets.QWidget(); central.setObjectName('fundo')
+        self.setCentralWidget(central)
+        raiz = QtWidgets.QVBoxLayout(central); raiz.setContentsMargins(16, 16, 16, 16); raiz.setSpacing(12)
+        raiz.addWidget(self._faixa())
+        raiz.addWidget(self._cabecalho())
+        raiz.addWidget(self._mais_opcoes())
+        raiz.addWidget(self._bloco_itens(), 1)
+        self.box_aviso = self._aviso(); raiz.addWidget(self.box_aviso)
+        raiz.addWidget(self._acoes())
+        raiz.addWidget(self._totais())
+
+    def _acoes(self):
+        w = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(10)
+        b_modelo = QtWidgets.QPushButton('📄 Modelo de Excel'); b_modelo.setObjectName('sec')
+        b_modelo.clicked.connect(self._abrir_modelo)
+        b_excel = QtWidgets.QPushButton('📂 Importar de Excel'); b_excel.setObjectName('sec')
+        b_excel.clicked.connect(self._importar_excel)
+        b_varios = QtWidgets.QPushButton('👥 Repetir p/ vários clientes'); b_varios.setObjectName('sec')
+        b_varios.clicked.connect(self._varios_clientes)
+        h.addWidget(b_modelo); h.addWidget(b_excel); h.addWidget(b_varios); h.addStretch()
+        if self.modo == 'orcamento':
+            b_salvar = QtWidgets.QPushButton('💾 Salvar orçamento'); b_salvar.setObjectName('sec')
+            b_salvar.clicked.connect(self._salvar_orcamento)
+            b_esp = QtWidgets.QPushButton('📄 Espelho p/ cliente')
+            b_esp.clicked.connect(self._espelho_cliente)
+            h.addWidget(b_salvar); h.addWidget(b_esp)
+        else:
+            b_conf = QtWidgets.QPushButton('✓ Conferir pedido')
+            b_conf.clicked.connect(self._conferir_atual)
+            h.addWidget(b_conf)
+        return w
+
+    # --------------------------------------------------------------- orçamento
+    def _total_atual(self):
+        bruto = sum(it['qtde'] * it['preco'] for it in self.itens)
+        desc = self.sp_desc.value() if hasattr(self, 'sp_desc') else 0
+        return bruto * (1 - desc / 100.0)
+
+    def _salvar_orcamento(self, avisar=True):
+        cod = self._codigo(self.ed_cliente.text())
+        cli = self.cat.cliente(cod) if cod else None
+        if not cli:
+            QtWidgets.QMessageBox.warning(self, 'Orçamento', 'Escolha o cliente primeiro.')
+            return None
+        if not self.itens:
+            QtWidgets.QMessageBox.warning(self, 'Orçamento', 'Adicione pelo menos um item.')
+            return None
+        bruto = self._pedido_bruto(cod, 'orcamento')
+        self._orc_numero = orc_mod.salvar(bruto, cli.get('NOME'), self._total_atual(),
+                                          numero=getattr(self, '_orc_numero', None))
+        if avisar:
+            QtWidgets.QMessageBox.information(self, 'Orçamento salvo',
+                                             f'Orçamento {self._orc_numero} salvo.\n'
+                                             'Você acha ele em "Meus orçamentos".')
+        return self._orc_numero
+
+    def _espelho_cliente(self):
+        num = self._salvar_orcamento(avisar=False)
+        if not num:
+            return
+        orc = orc_mod.ler(num)
+        cam = espelho_mod.gerar(orc, self.cat)
+        webbrowser.open('file:///' + os.path.abspath(cam).replace(os.sep, '/'))
+
+    def _faixa(self):
+        f = QtWidgets.QFrame(); f.setObjectName('faixa')
+        h = QtWidgets.QHBoxLayout(f); h.setContentsMargins(16, 12, 16, 12)
+        if os.path.exists(LOGO):
+            lg = QtWidgets.QLabel(); pm = QtGui.QPixmap(LOGO).scaledToHeight(34, QtCore.Qt.SmoothTransformation)
+            lg.setPixmap(pm); h.addWidget(lg); h.addSpacing(12)
+        col = QtWidgets.QVBoxLayout(); col.setSpacing(0)
+        t = QtWidgets.QLabel('Cadastro de Pedidos'); t.setStyleSheet('font-size:18px;font-weight:800')
+        s = QtWidgets.QLabel('Monte o pedido · o programa mostra a empresa certa de cada produto')
+        s.setStyleSheet('color:#7b879e;font-size:12px')
+        col.addWidget(t); col.addWidget(s); h.addLayout(col); h.addStretch()
+        self.lbl_and = QtWidgets.QLabel('Orçamento · fica salvo no PC, não vai ao WMC' if self.modo == 'orcamento'
+                                        else 'Confira e envie ao WMC')
+        self.lbl_and.setStyleSheet(f'color:{VERDE};font-weight:700'); h.addWidget(self.lbl_and)
+        return f
+
+    def _mais_opcoes(self):
+        card = QtWidgets.QFrame(); card.setProperty('class', 'card')
+        g = QtWidgets.QGridLayout(card); g.setContentsMargins(16, 12, 16, 14)
+        g.setHorizontalSpacing(12); g.setVerticalSpacing(10)
+
+        # mesmos campos do cabeçalho do pedido no app de celular
+        self.cb_cpagto = QtWidgets.QComboBox(); self.cb_cpagto.setMinimumWidth(200)
+        self.cb_cpagto.addItem('— do cadastro do cliente —', None)
+        for cod, desc in sorted(self.cat.cpagtos.items(), key=lambda kv: kv[1]):
+            self.cb_cpagto.addItem(desc, cod)
+
+        self.cb_portador = QtWidgets.QComboBox(); self.cb_portador.setMinimumWidth(170)
+        self.cb_portador.addItem('— do cadastro do cliente —', None)
+        for cod, desc in sorted((self.cat.portadores or {}).items(), key=lambda kv: kv[1]):
+            self.cb_portador.addItem(desc, cod)
+
+        self.cb_frete = QtWidgets.QComboBox()
+        self.cb_frete.addItem('— do cadastro do cliente —', None)   # igual ao celular (-1)
+        for cod, desc in FRETE.items():
+            self.cb_frete.addItem(desc, cod)
+
+        # Pontuação do app: 100% = normal; 0% = vira NFC-e
+        self.cb_pontuacao = QtWidgets.QComboBox()
+        self.cb_pontuacao.addItem('100% (normal)', 1)
+        self.cb_pontuacao.addItem('0% (vira NFC-e)', 0)
+
+        self.dt_entrega = QtWidgets.QDateEdit(); self.dt_entrega.setCalendarPopup(True)
+        self.dt_entrega.setDisplayFormat('dd/MM/yyyy'); self.dt_entrega.setDate(QtCore.QDate.currentDate())
+
+        self.sp_desc = QtWidgets.QDoubleSpinBox(); self.sp_desc.setRange(0, 100)
+        self.sp_desc.setDecimals(2); self.sp_desc.setSuffix(' %')
+        self.sp_desc.valueChanged.connect(self._reavaliar)
+
+        self.ed_oc = QtWidgets.QLineEdit(); self.ed_oc.setPlaceholderText('Nº da ordem de compra do cliente')
+        self.ed_obs = QtWidgets.QLineEdit(); self.ed_obs.setPlaceholderText('Observação (sai no espelho do orçamento)')
+
+        g.addWidget(self._campo('Condição de pagamento', self.cb_cpagto), 0, 0, 1, 2)
+        g.addWidget(self._campo('Portador', self.cb_portador), 0, 2)
+        g.addWidget(self._campo('Tipo do frete', self.cb_frete), 0, 3)
+        g.addWidget(self._campo('Entrega', self.dt_entrega), 0, 4)
+        g.addWidget(self._campo('Desconto', self.sp_desc), 0, 5)
+        g.addWidget(self._campo('Observação', self.ed_obs), 1, 0, 1, 3)
+        g.addWidget(self._campo('Pontuação', self.cb_pontuacao), 1, 3)
+        g.addWidget(self._campo('Nº OC', self.ed_oc), 1, 4, 1, 2)
+        g.setColumnStretch(0, 1); g.setColumnStretch(1, 1)
+        return card
+
+    def _campo(self, rotulo, widget):
+        w = QtWidgets.QWidget(); v = QtWidgets.QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(3)
+        r = QtWidgets.QLabel(rotulo.upper()); r.setProperty('class', 'rot'); r.setStyleSheet('color:#7b879e;font-weight:700;font-size:11px')
+        v.addWidget(r); v.addWidget(widget)
+        return w
+
+    def _cabecalho(self):
+        card = QtWidgets.QFrame(); card.setProperty('class', 'card')
+        g = QtWidgets.QGridLayout(card); g.setContentsMargins(16, 14, 16, 16); g.setHorizontalSpacing(12); g.setVerticalSpacing(10)
+
+        self.cb_empresa = QtWidgets.QComboBox()
+        self.cb_empresa.addItem('— deixar o programa decidir —', None)
+        for cod, nome in EMPRESAS.items():
+            self.cb_empresa.addItem(f'{cod} — {nome}', cod)
+        self.cb_empresa.currentIndexChanged.connect(self._reavaliar)
+
+        self.ed_cliente = QtWidgets.QLineEdit(); self.ed_cliente.setPlaceholderText('Código ou nome do cliente')
+        self._completer(self.ed_cliente, self._lista_clientes())
+        self.ed_cliente.textChanged.connect(self._cliente_mudou)
+        self.lbl_cliente = QtWidgets.QLabel('—'); self.lbl_cliente.setStyleSheet('color:#4b5875')
+
+        self.cb_tipo = QtWidgets.QComboBox()
+        for k, v in TIPOS.items():
+            self.cb_tipo.addItem(v, k)
+
+        self.cb_vendedor = QtWidgets.QComboBox(); self.cb_vendedor.setMinimumWidth(240)
+        popular_vendedores(self.cb_vendedor, self.cat, self.perfil)
+        self.cb_vendedor.currentIndexChanged.connect(self._reavaliar)
+
+        # a lista de preço é definida pelo CLIENTE (automático), não se escolhe
+        self._lista_cliente = None  # código da lista do cliente atual
+
+        g.addWidget(self._campo('Empresa', self.cb_empresa), 0, 0, 1, 2)
+        g.addWidget(self._campo('Tipo', self.cb_tipo), 0, 2)
+        g.addWidget(self._campo('Vendedor', self.cb_vendedor), 0, 3)
+        g.addWidget(self._campo('Cliente', self.ed_cliente), 1, 0, 1, 2)
+        wc = QtWidgets.QWidget(); vc = QtWidgets.QVBoxLayout(wc); vc.setContentsMargins(0, 0, 0, 0); vc.setSpacing(3)
+        vc.addWidget(QtWidgets.QLabel(''))  # alinhamento
+        vc.addWidget(self.lbl_cliente)
+        g.addWidget(wc, 1, 2, 1, 2)
+        self.lbl_lista = QtWidgets.QLabel('💲 O preço vem automático (promoção → lista do cliente → sistema)')
+        self.lbl_lista.setStyleSheet('color:#7b879e')
+        g.addWidget(self.lbl_lista, 2, 0, 1, 4)
+        g.setColumnStretch(1, 1); g.setColumnStretch(3, 1)
+        return card
+
+    def _bloco_itens(self):
+        card = QtWidgets.QFrame(); card.setProperty('class', 'card')
+        v = QtWidgets.QVBoxLayout(card); v.setContentsMargins(16, 14, 16, 16); v.setSpacing(10)
+        v.addWidget(self._rotulo_sec('Itens do pedido'))
+
+        linha = QtWidgets.QHBoxLayout(); linha.setSpacing(10)
+        self.ed_prod = QtWidgets.QLineEdit(); self.ed_prod.setPlaceholderText('Código ou nome do produto')
+        self._completer(self.ed_prod, self._lista_produtos())
+        self.ed_prod.textChanged.connect(self._previa_produto)
+        self.ed_prod.returnPressed.connect(self._add_item)
+        self.sp_qtde = QtWidgets.QDoubleSpinBox(); self.sp_qtde.setRange(0.01, 999999); self.sp_qtde.setValue(1); self.sp_qtde.setMaximumWidth(110)
+        self.sp_preco = QtWidgets.QDoubleSpinBox(); self.sp_preco.setRange(0, 9999999); self.sp_preco.setDecimals(2)
+        self.sp_preco.setPrefix('R$ '); self.sp_preco.setMaximumWidth(150)
+        bt = QtWidgets.QPushButton('＋ Adicionar'); bt.clicked.connect(self._add_item)
+        linha.addWidget(self._campo('Produto', self.ed_prod), 1)
+        linha.addWidget(self._campo('Quantidade', self.sp_qtde))
+        linha.addWidget(self._campo('Preço (0 = tabela)', self.sp_preco))
+        wbt = QtWidgets.QWidget(); vbt = QtWidgets.QVBoxLayout(wbt); vbt.setContentsMargins(0, 0, 0, 0); vbt.setSpacing(3)
+        vbt.addWidget(QtWidgets.QLabel('')); vbt.addWidget(bt)
+        linha.addWidget(wbt)
+        v.addLayout(linha)
+
+        self.previa = QtWidgets.QLabel(''); self.previa.setObjectName('previa')
+        self.previa.setWordWrap(True); self.previa.setContentsMargins(10, 8, 10, 8); self.previa.setVisible(False)
+        v.addWidget(self.previa)
+
+        self.tab = QtWidgets.QTableWidget(0, 9)
+        self.tab.setHorizontalHeaderLabels(['Código', 'Produto', 'Categoria', 'Qtde', 'Preço',
+                                            'Lista de preço', 'Total', 'Empresa / aviso', ''])
+        hh = self.tab.horizontalHeader()
+        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(7, QtWidgets.QHeaderView.Stretch)
+        self.tab.setColumnWidth(8, 40)
+        self.tab.verticalHeader().setVisible(False)
+        self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tab.cellDoubleClicked.connect(self._editar_preco)  # duplo-clique muda o preço
+        v.addWidget(self.tab, 1)
+        dica = QtWidgets.QLabel('Dica: dê duplo-clique num item para mudar o preço à mão.')
+        dica.setStyleSheet('color:#7b879e;font-size:11.5px'); v.addWidget(dica)
+
+        # resumo por empresa (chips)
+        self.lbl_resumo_rot = self._rotulo_sec('Como este pedido vai sair')
+        v.addWidget(self.lbl_resumo_rot)
+        self.wrap_chips = QtWidgets.QWidget(); self.lay_chips = QtWidgets.QHBoxLayout(self.wrap_chips)
+        self.lay_chips.setContentsMargins(0, 0, 0, 0); self.lay_chips.setSpacing(8); self.lay_chips.addStretch()
+        v.addWidget(self.wrap_chips)
+        return card
+
+    def _aviso(self):
+        box = QtWidgets.QFrame(); box.setObjectName('avisobox')
+        h = QtWidgets.QHBoxLayout(box); h.setContentsMargins(14, 12, 14, 12)
+        self.lbl_aviso = QtWidgets.QLabel(''); self.lbl_aviso.setWordWrap(True)
+        self.lbl_aviso.setStyleSheet('font-size:13px'); h.addWidget(self.lbl_aviso)
+        box.setVisible(False)
+        return box
+
+    def _totais(self):
+        tb = QtWidgets.QFrame(); tb.setObjectName('totbar')
+        h = QtWidgets.QHBoxLayout(tb); h.setContentsMargins(18, 14, 18, 14)
+        self.lbl_itens = QtWidgets.QLabel('0 itens'); self.lbl_itens.setStyleSheet('font-size:14px;font-weight:700')
+        self.lbl_qtde = QtWidgets.QLabel('Qtde 0'); self.lbl_qtde.setStyleSheet('font-size:14px')
+        self.lbl_total = QtWidgets.QLabel('R$ 0,00'); self.lbl_total.setStyleSheet('font-size:22px;font-weight:800')
+        h.addWidget(self.lbl_itens); h.addSpacing(18); h.addWidget(self.lbl_qtde); h.addStretch()
+        rt = QtWidgets.QLabel('TOTAL'); rt.setStyleSheet('color:#a3abbd;font-weight:700;font-size:11px')
+        h.addWidget(rt); h.addSpacing(8); h.addWidget(self.lbl_total)
+        return tb
+
+    def _rotulo_sec(self, txt):
+        l = QtWidgets.QLabel(txt); l.setStyleSheet(f'color:{MARINHO};font-weight:800;font-size:14px')
+        return l
+
+    def _completer(self, edit, itens):
+        comp = QtWidgets.QCompleter(itens, edit)
+        comp.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
+        comp.setFilterMode(QtCore.Qt.MatchContains)
+        comp.setCompletionMode(QtWidgets.QCompleter.PopupCompletion)
+        edit.setCompleter(comp)
+
+    # --------------------------------------------------------------- dados aux
+    def _lista_clientes(self):
+        return [f"{c} — {v.get('NOME')} [{v.get('UF') or '?'}]"
+                for c, v in self.cat.clientes.items() if str(v.get('SITUACAO') or 'A') != 'I']
+
+    def _lista_produtos(self):
+        return [f"{c} — {v.get('PRODUTO')}" for c, v in self.cat.produtos.items()]
+
+    @staticmethod
+    def _codigo(texto):
+        """Extrai o código de uma string 'cod — nome' ou de um código puro."""
+        t = (texto or '').strip()
+        return t.split(' — ', 1)[0].strip() if ' — ' in t else t
+
+    @property
+    def uf_cliente(self):
+        cli = self.cat.cliente(self._codigo(self.ed_cliente.text()))
+        return (cli or {}).get('UF') or ''
+
+    # --------------------------------------------------------------- eventos
+    def _cliente_mudou(self):
+        cod = self._codigo(self.ed_cliente.text())
+        cli = self.cat.cliente(cod) if cod else None
+        if not cod:
+            self.lbl_cliente.setText('—')
+        elif cli is None:
+            self.lbl_cliente.setText('⚠ cliente não encontrado')
+        else:
+            uf = cli.get('UF') or '?'
+            bloq = '  ·  ⛔ financeiro bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else ''
+            self.lbl_cliente.setText(f"✔ {cli.get('NOME')}  ·  {uf}{bloq}")
+            self.lbl_cliente.setStyleSheet('color:#067a54' if not bloq else '#b91c1c')
+            self._sugerir_lista(cod)
+            self._sugerir_cpagto(cli)
+        self._previa_produto()
+        self._reavaliar()
+
+    def _sugerir_cpagto(self, cli):
+        """Pré-seleciona condição de pagamento e portador do cadastro do cliente (pode trocar)."""
+        cp = str((cli or {}).get('CODCPAGTO') or '')
+        i = self.cb_cpagto.findData(cp) if cp else -1
+        self.cb_cpagto.setCurrentIndex(i if i >= 0 else 0)
+        po = str((cli or {}).get('CODPORTADOR') or '')
+        j = self.cb_portador.findData(po) if po else -1
+        self.cb_portador.setCurrentIndex(j if j >= 0 else 0)
+
+    def _sugerir_lista(self, cod_cliente):
+        """Descobre (automático) a lista do cliente e mostra qual é — sem escolher."""
+        self._lista_cliente = self.cat.lista_do_cliente(cod_cliente)
+        if self._lista_cliente is not None:
+            self.lbl_lista.setText(f'💲 Lista do cliente: {self.cat.nome_lista(self._lista_cliente)}  '
+                                   f'·  preço automático')
+        else:
+            self.lbl_lista.setText('💲 Cliente sem lista — usa o preço de venda do sistema (ou promoção)')
+
+    def _preco_lista(self, cod):
+        """(preço, texto da lista) do produto na lista DO CLIENTE. Preço None = não está na lista."""
+        lista = self._lista_cliente
+        if not lista:
+            return None, 'sem lista'
+        p = self.cat.preco_na_lista(cod, lista)
+        if p is None:
+            return None, f'fora da {self.cat.nome_lista(lista)}'
+        return p, self.cat.nome_lista(lista)
+
+    def _promo_item(self, cod):
+        """(nome, valor) da promoção aplicável ao cliente/vendedor atuais, ou None."""
+        cli = self.cat.cliente(self._codigo(self.ed_cliente.text()))
+        return self.cat.promocao_do_item(cod, cli, self.cb_vendedor.currentData())
+
+    def _preco_auto(self, cod, prod):
+        """Preço automático e de onde veio. Ordem: promoção > lista > preço de venda do sistema.
+        Devolve (preço, origem, promo_mais_cara)."""
+        promo = self._promo_item(cod)
+        preco_l, txt_l = self._preco_lista(cod)
+        if promo:
+            return promo[1], f'Promoção {promo[0]}', (preco_l is not None and promo[1] > preco_l)
+        if preco_l is not None:
+            return preco_l, txt_l, False
+        pv = _f(prod.get('PRECOVENDA')) or 0
+        return pv, ('preço de venda do sistema' if pv else 'digite o preço'), False
+
+    def _previa_produto(self):
+        cod = self._codigo(self.ed_prod.text())
+        prod = self.cat.produto(cod) if cod else None
+        if not prod:
+            self.previa.setVisible(False)
+            return
+        dec = self.regras.empresa(self.uf_cliente, ncm=prod.get('COD_NCM'),
+                                  codgrupo=prod.get('CODGRUPO'), codfamilia=prod.get('CODFAMILIA'))
+        est = _f(prod.get('ESTOQUEATUAL')) or 0
+        preco, origem, _ = self._preco_auto(cod, prod)
+        preco_str = (f"<b>{real(preco)}</b> <span style='color:#7b879e'>({origem})</span>" if preco
+                     else f"<b style='color:#b4235c'>{origem}</b>")
+        self.previa.setText(
+            f"<b>{prod.get('PRODUTO')}</b> &nbsp; · &nbsp; {dec['categoria']}<br>"
+            f"Preço: {preco_str} &nbsp;·&nbsp; estoque {est:.0f} &nbsp;·&nbsp; "
+            f"<b>empresa certa: {EMPRESAS.get(dec['empresa'], dec['empresa'])}</b>")
+        self.previa.setVisible(True)
+
+    def _add_item(self):
+        cod = self._codigo(self.ed_prod.text())
+        if not cod:
+            return
+        prod = self.cat.produto(cod)
+        if prod is None:
+            QtWidgets.QMessageBox.warning(self, 'Produto', f'Produto "{cod}" não encontrado.')
+            return
+        preco_digitado = self.sp_preco.value()
+        # automático: se você digitou vale; senão promoção > lista > preço de venda do sistema
+        if preco_digitado:
+            preco, txt_l, promo_maior = preco_digitado, 'preço que você digitou', False
+        else:
+            preco, txt_l, promo_maior = self._preco_auto(cod, prod)
+        self.itens.append({'cod': cod, 'desc': prod.get('PRODUTO'), 'ncm': prod.get('COD_NCM'),
+                           'grupo': prod.get('CODGRUPO'), 'familia': prod.get('CODFAMILIA'),
+                           'qtde': self.sp_qtde.value(), 'preco': preco, 'lista_txt': txt_l,
+                           'promo_maior': promo_maior,
+                           'pmin': _f(prod.get('PRECOMINIMO')), 'estoque': _f(prod.get('ESTOQUEATUAL'))})
+        self.ed_prod.clear(); self.sp_qtde.setValue(1); self.sp_preco.setValue(0)
+        self.previa.setVisible(False); self.ed_prod.setFocus()
+        self._reavaliar()
+
+    def _remover(self, i):
+        if 0 <= i < len(self.itens):
+            del self.itens[i]; self._reavaliar()
+
+    def _editar_preco(self, row, _col):
+        if not (0 <= row < len(self.itens)):
+            return
+        it = self.itens[row]
+        novo, ok = QtWidgets.QInputDialog.getDouble(
+            self, 'Mudar preço', f"{it['desc']}\n\nNovo preço (R$):", it['preco'], 0, 9999999, 2)
+        if ok:
+            it['preco'] = novo; it['lista_txt'] = 'preço que você digitou'; it['promo_maior'] = False
+            self._reavaliar()
+
+    # --------------------------------------------------------- Excel / massa
+    def _pedido_bruto(self, cliente_cod, origem):
+        """Monta um pedido bruto a partir do estado atual da tela, para um cliente."""
+        empresa_topo = self.cb_empresa.currentData()
+        # vazio ou matriz/filial: programa decide por item; Cable Box/CB Freedom: força a empresa
+        empresa = empresa_topo if empresa_topo in (1, 4) else ''
+        return {
+            'origem': origem, 'vendedor': self.cb_vendedor.currentData(),
+            'cliente': cliente_cod, 'empresa': empresa, 'tipo': self.cb_tipo.currentData(),
+            'cpagto': self.cb_cpagto.currentData(), 'portador': self.cb_portador.currentData(),
+            'frete': self.cb_frete.currentData(), 'entrega': self.dt_entrega.date().toString('yyyy-MM-dd'),
+            'oc': self.ed_oc.text().strip(), 'obs': self.ed_obs.text().strip(),
+            'desconto': self.sp_desc.value(), 'modo': self.modo,
+            'rendimento': self.cb_pontuacao.currentData(),
+            'empresa_topo': self.cb_empresa.currentData(),
+            'itens': [{'produto': it['cod'], 'qtde': it['qtde'], 'preco': it['preco']}
+                      for it in self.itens]}
+
+    # --------------------------------------------------------- carregar orçamento
+    @staticmethod
+    def _por_dado(combo, valor):
+        """Seleciona no combo o item cujo dado = valor (compara como texto)."""
+        if valor in (None, ''):
+            combo.setCurrentIndex(0); return
+        for i in range(combo.count()):
+            if str(combo.itemData(i)) == str(valor):
+                combo.setCurrentIndex(i); return
+
+    def carregar(self, bruto, orc_numero=None):
+        """Põe na tela um pedido/orçamento salvo (bruto). orc_numero liga a tela ao orçamento."""
+        self._por_dado(self.cb_empresa, bruto.get('empresa_topo', bruto.get('empresa')))
+        self._por_dado(self.cb_vendedor, bruto.get('vendedor'))
+        self._por_dado(self.cb_tipo, bruto.get('tipo') or 'V')
+        cod = str(bruto.get('cliente') or '')
+        cli = self.cat.cliente(cod) if cod else None
+        self.ed_cliente.setText(f"{cod} — {cli.get('NOME')}" if cli else cod)  # dispara _cliente_mudou
+        # depois do cliente (que sugere cpagto/portador), aplica o que estava salvo
+        if bruto.get('cpagto') not in (None, ''):
+            self._por_dado(self.cb_cpagto, bruto.get('cpagto'))
+        if bruto.get('portador') not in (None, ''):
+            self._por_dado(self.cb_portador, bruto.get('portador'))
+        self._por_dado(self.cb_frete, bruto.get('frete'))
+        self._por_dado(self.cb_pontuacao, bruto.get('rendimento', 1))
+        d = QtCore.QDate.fromString(str(bruto.get('entrega') or ''), 'yyyy-MM-dd')
+        hoje = QtCore.QDate.currentDate()
+        self.dt_entrega.setDate(d if d.isValid() and d >= hoje else hoje)
+        self.ed_oc.setText(bruto.get('oc') or ''); self.ed_obs.setText(bruto.get('obs') or '')
+        self.sp_desc.setValue(float(bruto.get('desconto') or 0))
+        self.itens = []
+        for it in bruto.get('itens', []):
+            prod = self.cat.produto(it['produto']) or {}
+            self.itens.append({'cod': it['produto'], 'desc': prod.get('PRODUTO') or it['produto'],
+                               'ncm': prod.get('COD_NCM'), 'grupo': prod.get('CODGRUPO'),
+                               'familia': prod.get('CODFAMILIA'), 'qtde': float(it['qtde']),
+                               'preco': float(it['preco']), 'lista_txt': 'preço do orçamento',
+                               'promo_maior': False, 'pmin': _f(prod.get('PRECOMINIMO')),
+                               'estoque': _f(prod.get('ESTOQUEATUAL'))})
+        if orc_numero:
+            self._orc_numero = orc_numero
+            self.setWindowTitle(self.windowTitle() + f' — {orc_numero}')
+        self._reavaliar()
+
+    def _conferir(self, pedidos_montados):
+        if not pedidos_montados:
+            QtWidgets.QMessageBox.information(self, 'Conferir', 'Não há nada para conferir.')
+            return
+        DialogConferencia(pedidos_montados, self, catalogo=self.cat,
+                          pode_enviar=(self.modo == 'pedido')).exec()
+        # pedido que veio de um orçamento: enviado tudo -> marca o orçamento como "virou pedido"
+        num = getattr(self, '_orc_numero', None)
+        if self.modo == 'pedido' and num:
+            ok = [p for p in pedidos_montados if not p['erros']]
+            if ok and all(p.get('enviado') for p in ok):
+                orc_mod.marcar_virou_pedido(num, [p['enviado'] for p in ok])
+                self._orc_numero = None
+
+    def _conferir_atual(self):
+        cod = self._codigo(self.ed_cliente.text())
+        if not cod:
+            QtWidgets.QMessageBox.warning(self, 'Conferir', 'Escolha o cliente primeiro.')
+            return
+        if self.cb_vendedor.currentData() is None:
+            QtWidgets.QMessageBox.warning(self, 'Conferir', 'Escolha o vendedor primeiro.')
+            return
+        if not self.itens:
+            QtWidgets.QMessageBox.warning(self, 'Conferir', 'Adicione pelo menos um item.')
+            return
+        brutos = [self._pedido_bruto(cod, f'Pedido de {cod}')]
+        self._conferir(self.montador.montar(brutos))
+
+    def _importar_excel(self):
+        arq, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Escolha o Excel de pedidos', os.path.join(BASE, 'modelo'),
+            'Planilha Excel (*.xlsx);;Todos (*.*)')
+        if not arq:
+            return
+        brutos, erros = ler_excel(arq)
+        if not brutos:
+            QtWidgets.QMessageBox.warning(self, 'Excel', 'Não encontrei pedidos no arquivo.\n' + '\n'.join(erros))
+            return
+        self._conferir(self.montador.montar(brutos))
+
+    def _abrir_modelo(self):
+        modelo = os.path.join(BASE, 'modelo', 'Modelo de Pedidos.xlsx')
+        if os.path.exists(modelo):
+            os.startfile(modelo)
+        else:
+            QtWidgets.QMessageBox.information(self, 'Modelo', 'Modelo não encontrado em modelo\\Modelo de Pedidos.xlsx')
+
+    def _varios_clientes(self):
+        if self.cb_vendedor.currentData() is None:
+            QtWidgets.QMessageBox.warning(self, 'Vários clientes', 'Escolha o vendedor primeiro.')
+            return
+        if not self.itens:
+            QtWidgets.QMessageBox.warning(self, 'Vários clientes',
+                                          'Monte o pedido com os itens primeiro; depois escolha os clientes.')
+            return
+        dlg = DialogClientes(self.cat, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        escolhidos = dlg.escolhidos()
+        if not escolhidos:
+            return
+        brutos = [self._pedido_bruto(c, f'Vários clientes · {c}') for c in escolhidos]
+        self._conferir(self.montador.montar(brutos))
+
+    # --------------------------------------------------------------- render
+    def _reavaliar(self):
+        empresa_topo = self.cb_empresa.currentData()
+        vend_topo = self.cb_vendedor.currentData()
+        uf = self.uf_cliente
+        self.tab.setRowCount(len(self.itens))
+        avisos = []
+        por_empresa = {}
+        for i, it in enumerate(self.itens):
+            dec = self.regras.empresa(uf, ncm=it['ncm'], codgrupo=it['grupo'], codfamilia=it['familia'])
+            sug = dec['empresa']; it['categoria'] = dec['categoria']
+            if empresa_topo is None:
+                # empresa vazia: programa decide; mostra a empresa certa de cada item (sem alerta)
+                destino = sug; divergente = False
+                texto = f"➜ {EMPRESAS.get(sug, sug)}"
+            elif empresa_topo in EMPRESAS_AUTO and sug != empresa_topo:
+                destino = sug; divergente = True
+                vend_sug = self.cat.vendedor_na_empresa(vend_topo, sug) if vend_topo else None
+                if vend_sug:
+                    vnome = (self.cat.vendedor(vend_sug) or {}).get('NOME', '')
+                    texto = f"➜ {EMPRESAS.get(sug, sug)} · vend. {vnome} ({vend_sug})"
+                else:
+                    texto = f"➜ {EMPRESAS.get(sug, sug)} · (vendedor sem cadastro aqui)"
+                avisos.append(f"<b>{it['cod']}</b> {it['desc'][:34]} &nbsp; {texto}")
+            else:
+                destino = empresa_topo; divergente = False
+                texto = EMPRESAS.get(empresa_topo, empresa_topo)
+            por_empresa.setdefault(destino, {'n': 0, 'total': 0})
+            por_empresa[destino]['n'] += 1
+            por_empresa[destino]['total'] += it['qtde'] * it['preco']
+            self._linha(i, it, texto, divergente)
+        self._chips(por_empresa, empresa_topo)
+        self._totais_upd()
+        if avisos:
+            self.lbl_aviso.setText('⚠ <b>Estes produtos deveriam sair por outra empresa:</b><br>• '
+                                   + '<br>• '.join(avisos))
+            self.box_aviso.setVisible(True)
+        else:
+            self.box_aviso.setVisible(False)
+
+    def _linha(self, i, it, texto_emp, divergente):
+        total = it['qtde'] * it['preco']
+        extra = []
+        if it['pmin'] and it['preco'] < it['pmin']:
+            extra.append('preço baixo')
+        if it['estoque'] is not None and it['qtde'] > it['estoque']:
+            extra.append(f"estoque {it['estoque']:.0f}")
+        if it.get('promo_maior'):
+            extra.append('promoção + cara que a lista')
+        emp_txt = texto_emp + (('  ·  ⚠ ' + ' · '.join(extra)) if extra else '')
+        preco_txt = real(it['preco']) if it['preco'] else '— digite —'
+        vals = [it['cod'], str(it['desc'] or '')[:46], it['categoria'],
+                f"{it['qtde']:g}", preco_txt, it.get('lista_txt', ''), real(total), emp_txt]
+        for c, val in enumerate(vals):
+            cel = QtWidgets.QTableWidgetItem(val)
+            if divergente:
+                cel.setBackground(QtGui.QColor(AMARELO))
+            if c in (3, 4, 6):
+                cel.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            if c == 4 and not it['preco']:
+                cel.setForeground(QtGui.QColor('#b4235c'))
+            self.tab.setItem(i, c, cel)
+        bt = QtWidgets.QPushButton('✕'); bt.setObjectName('sec'); bt.setFixedSize(28, 28)
+        bt.setStyleSheet('background:#fff;color:#b91c1c;border:1px solid #e1e7ef;border-radius:8px;font-weight:800')
+        bt.clicked.connect(lambda _, idx=i: self._remover(idx))
+        self.tab.setCellWidget(i, 8, bt)
+
+    def _chips(self, por_empresa, empresa_topo):
+        while self.lay_chips.count() > 1:
+            w = self.lay_chips.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        if not por_empresa:
+            c = chip('Nenhum item ainda', '#e8edf5', '#4b5875')
+            self.lay_chips.insertWidget(0, c); return
+        for emp, d in sorted(por_empresa.items()):
+            divergente = emp != empresa_topo and empresa_topo in EMPRESAS_AUTO
+            cor_f, cor_t = (('#FFF6E0', '#8a6400') if divergente else ('rgba(14,159,110,.12)', '#067a54'))
+            texto = f"{EMPRESAS.get(emp, emp)} · {d['n']} item(ns) · {real(d['total'])}"
+            self.lay_chips.insertWidget(self.lay_chips.count() - 1, chip(texto, cor_f, cor_t))
+
+    def _totais_upd(self):
+        n = len(self.itens)
+        q = sum(it['qtde'] for it in self.itens)
+        bruto = sum(it['qtde'] * it['preco'] for it in self.itens)
+        desc = self.sp_desc.value() if hasattr(self, 'sp_desc') else 0
+        t = bruto * (1 - desc / 100.0)
+        self.lbl_itens.setText(f'{n} ' + ('item' if n == 1 else 'itens'))
+        self.lbl_qtde.setText(f'Qtde {q:g}')
+        if desc:
+            self.lbl_total.setText(f'{real(t)}  (−{desc:g}%)')
+        else:
+            self.lbl_total.setText(real(t))
+
+
+class DialogConferencia(QtWidgets.QDialog):
+    """Mostra os pedidos montados dentro do próprio programa (sem navegador)."""
+    def __init__(self, pedidos, pai=None, catalogo=None, pode_enviar=False):
+        super().__init__(pai)
+        self.pedidos = pedidos
+        self.cat = catalogo
+        self.setWindowTitle('Conferência dos pedidos')
+        self.resize(820, 720)
+        self.setStyleSheet(QSS)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+
+        ok = [p for p in pedidos if not p['erros']]
+        com_erro = [p for p in pedidos if p['erros']]
+        total = sum(p['total'] for p in ok)
+        por_emp = {}
+        for p in ok:
+            d = por_emp.setdefault(p['empresa_nome'], {'n': 0, 't': 0})
+            d['n'] += 1; d['t'] += p['total']
+
+        topo = QtWidgets.QFrame(); topo.setProperty('class', 'card')
+        tl = QtWidgets.QVBoxLayout(topo); tl.setContentsMargins(16, 12, 16, 14)
+        cab = QtWidgets.QLabel(f"<b style='font-size:17px'>{len(pedidos)} pedido(s)</b> &nbsp; "
+                               f"· &nbsp; {len(ok)} ok &nbsp; · &nbsp; {len(com_erro)} com erro "
+                               f"&nbsp; · &nbsp; total <b>{real(total)}</b>")
+        tl.addWidget(cab)
+        chips = QtWidgets.QHBoxLayout(); chips.setSpacing(8)
+        for nome, d in sorted(por_emp.items()):
+            chips.addWidget(chip(f"{nome} · {d['n']} · {real(d['t'])}", 'rgba(14,159,110,.12)', '#067a54'))
+        chips.addStretch(); tl.addLayout(chips)
+        v.addWidget(topo)
+
+        scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        inner = QtWidgets.QWidget(); il = QtWidgets.QVBoxLayout(inner); il.setContentsMargins(0, 0, 0, 0); il.setSpacing(10)
+        for i, p in enumerate(pedidos, 1):
+            il.addWidget(self._card(i, p))
+        il.addStretch(); scroll.setWidget(inner); v.addWidget(scroll, 1)
+
+        rod = QtWidgets.QHBoxLayout()
+        b_nav = QtWidgets.QPushButton('Abrir no navegador'); b_nav.setObjectName('sec'); b_nav.clicked.connect(self._navegador)
+        fechar = QtWidgets.QPushButton('Fechar'); fechar.setObjectName('sec'); fechar.clicked.connect(self.accept)
+        rod.addWidget(b_nav); rod.addStretch(); rod.addWidget(fechar)
+        self.b_enviar = None
+        if pode_enviar and ok and self.cat is not None:
+            self.b_enviar = QtWidgets.QPushButton(f'📤 Enviar ao WMC ({len(ok)})')
+            self.b_enviar.clicked.connect(self._enviar)
+            rod.addWidget(self.b_enviar)
+        v.addLayout(rod)
+
+    def _enviar(self):
+        from .envio import Enviador, ErroEnvio
+        pend = [p for p in self.pedidos if not p['erros'] and not p.get('enviado')]
+        if not pend:
+            QtWidgets.QMessageBox.information(self, 'Enviar', 'Todos os pedidos sem erro já foram enviados.')
+            return
+        total = sum(p['total'] for p in pend)
+        resp = QtWidgets.QMessageBox.question(
+            self, 'Enviar ao WMC',
+            f'Enviar {len(pend)} pedido(s), total {real(total)}, ao WMC?\n\n'
+            'Eles entram de verdade no sistema, em nome dos vendedores mostrados.\n'
+            'Pedidos com erro não são enviados.')
+        if resp != QtWidgets.QMessageBox.Yes:
+            return
+        env = Enviador(self.cat)
+        prog = QtWidgets.QProgressDialog('Enviando pedidos…', None, 0, len(pend), self)
+        prog.setWindowTitle('Enviando'); prog.setMinimumDuration(0); prog.setValue(0)
+        res_ok, res_erro = [], []
+        for n, p in enumerate(pend, 1):
+            prog.setLabelText(f"Enviando {n} de {len(pend)} — cliente {p['cliente']} ({p['empresa_nome']})")
+            QtWidgets.QApplication.processEvents()
+            try:
+                r = env.enviar(p)
+                p['enviado'] = r['nropedido'] or f"{r['vendedor']}-{r['id']}"
+                res_ok.append(f"✓ Cliente {p['cliente']} · {p['empresa_nome']} · {real(p['total'])} → pedido {p['enviado']}")
+            except ErroEnvio as e:
+                res_erro.append(f"✗ Cliente {p['cliente']} · {p['empresa_nome']}: {e}")
+            except Exception as e:  # rede, servidor fora etc.
+                res_erro.append(f"✗ Cliente {p['cliente']} · {p['empresa_nome']}: falha de comunicação ({e})")
+            prog.setValue(n)
+        prog.close()
+        if self.b_enviar is not None:
+            faltam = [p for p in self.pedidos if not p['erros'] and not p.get('enviado')]
+            self.b_enviar.setText(f'📤 Reenviar os que falharam ({len(faltam)})' if faltam else '✓ Enviados')
+            self.b_enviar.setEnabled(bool(faltam))
+        texto = '\n'.join(res_ok + res_erro)
+        caixa = QtWidgets.QMessageBox.warning if res_erro else QtWidgets.QMessageBox.information
+        caixa(self, 'Resultado do envio', f'{len(res_ok)} enviado(s), {len(res_erro)} com falha.\n\n{texto}')
+
+    def _card(self, i, p):
+        card = QtWidgets.QFrame(); card.setProperty('class', 'card')
+        if p['erros']:
+            card.setStyleSheet('QFrame{background:#fff;border:1px solid rgba(220,38,38,.4);border-radius:14px}')
+        c = QtWidgets.QVBoxLayout(card); c.setContentsMargins(14, 12, 14, 12); c.setSpacing(6)
+        selo = ('<span style="color:#b91c1c">✗ erro</span>' if p['erros']
+                else ('<span style="color:#b4235c">⎇ dividido</span>' if p['dividido']
+                      else '<span style="color:#067a54">✓ ok</span>'))
+        c.addWidget(QtWidgets.QLabel(f"<b style='color:{ROSA}'>#{i}</b> &nbsp;<span style='color:#7b879e'>"
+                                     f"{p['origem']}</span> &nbsp; {selo}"))
+        c.addWidget(QtWidgets.QLabel(
+            f"Cliente <b>{p['cliente']}</b> {p['cliente_nome']} "
+            f"<span style='background:#e8edf5;border-radius:5px;padding:1px 6px'>{p['uf'] or '?'}</span> "
+            f"· Vendedor <b>{p['vendedor']}</b>"))
+        emp = QtWidgets.QLabel(f"➜ <b>{p['empresa_nome']}</b> &nbsp;·&nbsp; total <b>{real(p['total'])}</b>")
+        emp.setStyleSheet('background:#f6f8fc;border:1px solid #e1e7ef;border-radius:8px;padding:6px 10px')
+        c.addWidget(emp)
+        linhas = []
+        for it in p['itens']:
+            av = f" &nbsp;<span style='color:#9a5a06'>⚠ {it['aviso']}</span>" if it.get('aviso') else ''
+            linhas.append(f"• {it['produto_cod']} &nbsp;{str(it.get('descricao',''))[:38]} &nbsp;—&nbsp; "
+                          f"{it['qtde']:g} × {real(it['preco'])} = <b>{real(it['qtde']*it['preco'])}</b>"
+                          f" &nbsp;<span style='color:#7b879e'>[{it.get('categoria','')}]</span>{av}")
+        if linhas:
+            itens = QtWidgets.QLabel('<br>'.join(linhas)); itens.setWordWrap(True)
+            itens.setStyleSheet('font-size:12.5px'); c.addWidget(itens)
+        for a in p['avisos']:
+            al = QtWidgets.QLabel(f'⚠ {a}'); al.setWordWrap(True)
+            al.setStyleSheet('background:#FFF6E0;border:1px solid #E3B341;border-radius:8px;padding:5px 9px;color:#8a6400;font-size:12px')
+            c.addWidget(al)
+        for e in p['erros']:
+            el = QtWidgets.QLabel(f'✗ {e}'); el.setWordWrap(True)
+            el.setStyleSheet('background:rgba(220,38,38,.1);border:1px solid rgba(220,38,38,.3);border-radius:8px;padding:5px 9px;color:#b91c1c;font-size:12px')
+            c.addWidget(el)
+        return card
+
+    def _navegador(self):
+        import tempfile
+        import webbrowser
+        saida = os.path.join(tempfile.gettempdir(), 'conferencia_pedidos.html')
+        gerar_conferencia(self.pedidos, saida, nome_arquivo='montado na janela')
+        webbrowser.open('file:///' + saida.replace('\\', '/'))
+
+
+class DialogClientes(QtWidgets.QDialog):
+    """Escolher vários clientes para repetir o mesmo pedido."""
+    def __init__(self, catalogo, pai=None):
+        super().__init__(pai)
+        self.cat = catalogo
+        self.setWindowTitle('Repetir pedido para vários clientes')
+        self.resize(560, 620)
+        self.setStyleSheet(QSS)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+        v.addWidget(QtWidgets.QLabel('Marque os clientes que vão receber este mesmo pedido.'))
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por nome, código ou UF')
+        self.busca.textChanged.connect(self._filtrar); v.addWidget(self.busca)
+
+        self.lista = QtWidgets.QListWidget()
+        self.lista.setAlternatingRowColors(True)
+        self.lista.itemClicked.connect(self._alternar)  # clicar na linha marca/desmarca
+        self._todos = []
+        for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+            if str(cli.get('SITUACAO') or 'A') == 'I':
+                continue
+            txt = f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}"
+            it = QtWidgets.QListWidgetItem(txt)
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+            it.setCheckState(QtCore.Qt.Unchecked)
+            it.setData(QtCore.Qt.UserRole, c)
+            self.lista.addItem(it); self._todos.append(it)
+        v.addWidget(self.lista, 1)
+
+        baixo = QtWidgets.QHBoxLayout()
+        b_todos = QtWidgets.QPushButton('Marcar os filtrados'); b_todos.setObjectName('sec')
+        b_todos.clicked.connect(lambda: self._marcar_visiveis(True))
+        b_limpar = QtWidgets.QPushButton('Limpar'); b_limpar.setObjectName('sec')
+        b_limpar.clicked.connect(lambda: self._marcar_visiveis(False, todos=True))
+        self.lbl_sel = QtWidgets.QLabel('0 selecionados'); self.lbl_sel.setStyleSheet('font-weight:700')
+        baixo.addWidget(b_todos); baixo.addWidget(b_limpar); baixo.addStretch(); baixo.addWidget(self.lbl_sel)
+        v.addLayout(baixo)
+        self.lista.itemChanged.connect(self._contar)
+
+        bb = QtWidgets.QHBoxLayout()
+        cancel = QtWidgets.QPushButton('Cancelar'); cancel.setObjectName('sec'); cancel.clicked.connect(self.reject)
+        ok = QtWidgets.QPushButton('Conferir pedidos'); ok.clicked.connect(self.accept)
+        bb.addStretch(); bb.addWidget(cancel); bb.addWidget(ok); v.addLayout(bb)
+
+    def _filtrar(self, texto):
+        t = (texto or '').lower()
+        for it in self._todos:
+            it.setHidden(t not in it.text().lower())
+
+    def _alternar(self, it):
+        it.setCheckState(QtCore.Qt.Unchecked if it.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
+
+    def _marcar_visiveis(self, marcar, todos=False):
+        estado = QtCore.Qt.Checked if marcar else QtCore.Qt.Unchecked
+        self.lista.blockSignals(True)  # evita recalcular a cada item (lento com milhares)
+        for it in self._todos:
+            if todos or not it.isHidden():
+                it.setCheckState(estado)
+        self.lista.blockSignals(False)
+        self._contar()
+
+    def _contar(self):
+        self.lbl_sel.setText(f'{len(self.escolhidos())} selecionados')
+
+    def escolhidos(self):
+        return [it.data(QtCore.Qt.UserRole) for it in self._todos
+                if it.checkState() == QtCore.Qt.Checked]
+
+
+class TelaOrcamentos(QtWidgets.QMainWindow):
+    """Meus orçamentos: lista os salvos no PC e deixa abrir, ver espelho, virar pedido ou excluir."""
+    COLS = ['Número', 'Data', 'Cliente', 'Vendedor', 'Total', 'Situação']
+
+    def __init__(self, menu):
+        super().__init__(menu)
+        self.menu = menu; self.cat = menu.cat
+        self.setWindowTitle('WMC Vendas — Meus orçamentos')
+        self.resize(980, 620); self.setStyleSheet(QSS)
+        central = QtWidgets.QWidget(); central.setObjectName('fundo'); self.setCentralWidget(central)
+        v = QtWidgets.QVBoxLayout(central); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+        topo = QtWidgets.QHBoxLayout()
+        t = QtWidgets.QLabel('Meus orçamentos'); t.setStyleSheet(f'color:{MARINHO};font-size:18px;font-weight:800')
+        topo.addWidget(t); topo.addStretch()
+        self.ck_conv = QtWidgets.QCheckBox('Mostrar os que já viraram pedido'); self.ck_conv.toggled.connect(self.recarregar)
+        topo.addWidget(self.ck_conv)
+        b_novo = QtWidgets.QPushButton('＋ Novo orçamento'); b_novo.clicked.connect(lambda: menu._abrir_orcamento_novo())
+        topo.addWidget(b_novo); v.addLayout(topo)
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por número, cliente ou vendedor...')
+        self.busca.textChanged.connect(self.recarregar); v.addWidget(self.busca)
+        self.tab = QtWidgets.QTableWidget(0, len(self.COLS)); self.tab.setHorizontalHeaderLabels(self.COLS)
+        self.tab.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        self.tab.verticalHeader().setVisible(False); self.tab.setAlternatingRowColors(True)
+        self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.tab.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.tab.cellDoubleClicked.connect(lambda *_: self._abrir())
+        v.addWidget(self.tab, 1)
+        rod = QtWidgets.QHBoxLayout()
+        for txt, cb, sec in (('🗑 Excluir', self._excluir, True), ('📄 Espelho p/ cliente', self._espelho, True),
+                             ('✏ Abrir / editar', self._abrir, True), ('🧾 Virar pedido', self._virar, False)):
+            b = QtWidgets.QPushButton(txt); b.clicked.connect(cb)
+            if sec:
+                b.setObjectName('sec')
+            rod.addWidget(b)
+            if txt.startswith('🗑'):
+                rod.addStretch()
+        v.addLayout(rod)
+        self.recarregar()
+
+    def showEvent(self, e):
+        self.recarregar(); super().showEvent(e)
+
+    def recarregar(self, *_):
+        t = self.busca.text().strip().lower()
+        self._orcs = []
+        for o in orc_mod.listar(self.menu.perfil):
+            if o.get('status') == 'virou_pedido' and not self.ck_conv.isChecked():
+                continue
+            vend = self.cat.vendedor(o.get('vendedor')) or {}
+            o['_vend_nome'] = vend.get('NOME') or str(o.get('vendedor') or '—')
+            texto = f"{o['numero']} {o.get('cliente')} {o.get('cliente_nome')} {o['_vend_nome']}".lower()
+            if t and t not in texto:
+                continue
+            self._orcs.append(o)
+        self.tab.setRowCount(len(self._orcs))
+        for i, o in enumerate(self._orcs):
+            sit = ('✓ virou pedido ' + ', '.join(o.get('pedidos') or [])) if o.get('status') == 'virou_pedido' else 'aberto'
+            vals = [o['numero'], (o.get('criado') or '')[:16], f"{o.get('cliente')} — {o.get('cliente_nome') or ''}",
+                    o['_vend_nome'], real(o.get('total') or 0), sit]
+            for c, val in enumerate(vals):
+                self.tab.setItem(i, c, QtWidgets.QTableWidgetItem(str(val)))
+
+    def _sel(self):
+        r = self.tab.currentRow()
+        if not (0 <= r < len(self._orcs)):
+            QtWidgets.QMessageBox.information(self, 'Orçamentos', 'Clique num orçamento da lista primeiro.')
+            return None
+        return orc_mod.ler(self._orcs[r]['numero'])
+
+    def _abrir(self):
+        o = self._sel()
+        if o:
+            self.menu._abrir_janela('orcamento', o['bruto'], o['numero'])
+
+    def _virar(self):
+        o = self._sel()
+        if not o:
+            return
+        if o.get('status') == 'virou_pedido':
+            r = QtWidgets.QMessageBox.question(self, 'Virar pedido',
+                f"Este orçamento já virou o(s) pedido(s) {', '.join(o.get('pedidos') or [])}.\nLançar de novo mesmo assim?")
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+        self.menu._abrir_janela('pedido', o['bruto'], o['numero'])
+
+    def _espelho(self):
+        o = self._sel()
+        if o:
+            cam = espelho_mod.gerar(o, self.cat)
+            webbrowser.open('file:///' + os.path.abspath(cam).replace(os.sep, '/'))
+
+    def _excluir(self):
+        o = self._sel()
+        if not o:
+            return
+        r = QtWidgets.QMessageBox.question(self, 'Excluir', f"Excluir o orçamento {o['numero']} ({o.get('cliente_nome')})?")
+        if r == QtWidgets.QMessageBox.Yes:
+            orc_mod.excluir(o['numero']); self.recarregar()
+
+
+class DialogDetalhe(QtWidgets.QDialog):
+    """Ficha de um cliente ou produto (só leitura) com botões de ação."""
+    def __init__(self, titulo, linhas, acoes, pai=None):
+        super().__init__(pai)
+        self.setWindowTitle(titulo); self.setStyleSheet(QSS); self.setMinimumWidth(520)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(10)
+        t = QtWidgets.QLabel(titulo); t.setWordWrap(True)
+        t.setStyleSheet(f'color:{MARINHO};font-size:16px;font-weight:800'); v.addWidget(t)
+        card = QtWidgets.QFrame(); card.setProperty('class', 'card')
+        g = QtWidgets.QGridLayout(card); g.setContentsMargins(14, 12, 14, 12); g.setVerticalSpacing(6)
+        for i, (rot, val) in enumerate(linhas):
+            r = QtWidgets.QLabel(rot); r.setStyleSheet('color:#7b879e;font-weight:700')
+            x = QtWidgets.QLabel(str(val)); x.setWordWrap(True)
+            x.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            g.addWidget(r, i, 0, QtCore.Qt.AlignTop); g.addWidget(x, i, 1)
+        g.setColumnStretch(1, 1); v.addWidget(card)
+        rod = QtWidgets.QHBoxLayout(); rod.addStretch()
+        f = QtWidgets.QPushButton('Fechar'); f.setObjectName('sec'); f.clicked.connect(self.reject); rod.addWidget(f)
+        for txt, cb in acoes:
+            b = QtWidgets.QPushButton(txt)
+            b.clicked.connect(lambda _=False, cb=cb: (self.accept(), cb()))
+            rod.addWidget(b)
+        v.addLayout(rod)
+
+
+class TelaConsulta(QtWidgets.QMainWindow):
+    """Base de consulta: busca + tabela (só leitura), visual Freedom.
+    ao_abrir(codigo): chamado no duplo-clique (código = 1ª coluna)."""
+    def __init__(self, titulo, colunas, linhas, pai=None, ao_abrir=None):
+        super().__init__(pai)
+        self._ao_abrir = ao_abrir
+        self.setWindowTitle(f'WMC Vendas — {titulo}')
+        self.resize(900, 680); self.setStyleSheet(QSS)
+        self._linhas = linhas  # lista de tuplas (já formatadas)
+        central = QtWidgets.QWidget(); central.setObjectName('fundo'); self.setCentralWidget(central)
+        v = QtWidgets.QVBoxLayout(central); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+        topo = QtWidgets.QLabel(titulo); topo.setStyleSheet(f'color:{MARINHO};font-size:18px;font-weight:800')
+        v.addWidget(topo)
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar...')
+        self.busca.textChanged.connect(self._filtrar); v.addWidget(self.busca)
+        self.tab = QtWidgets.QTableWidget(0, len(colunas))
+        self.tab.setHorizontalHeaderLabels(colunas)
+        self.tab.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        self.tab.verticalHeader().setVisible(False)
+        self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.tab.setAlternatingRowColors(True)
+        self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        if ao_abrir:
+            self.tab.cellDoubleClicked.connect(lambda r, _c: self._ao_abrir(self.tab.item(r, 0).text()))
+        v.addWidget(self.tab, 1)
+        self.lbl = QtWidgets.QLabel(''); self.lbl.setStyleSheet('color:#7b879e'); v.addWidget(self.lbl)
+        if ao_abrir:
+            self.lbl_dica = QtWidgets.QLabel('Dê dois cliques numa linha para ver a ficha completa.')
+            self.lbl_dica.setStyleSheet('color:#7b879e;font-size:12px'); v.addWidget(self.lbl_dica)
+        self._preencher(self._linhas)
+
+    def _preencher(self, linhas):
+        linhas = linhas[:3000]  # tabela leve; a busca acha o resto
+        self.tab.setUpdatesEnabled(False)
+        self.tab.setRowCount(len(linhas))
+        for i, lin in enumerate(linhas):
+            for c, val in enumerate(lin):
+                self.tab.setItem(i, c, QtWidgets.QTableWidgetItem(str(val)))
+        self.tab.setUpdatesEnabled(True)
+        self.lbl.setText(f'{len(linhas)} de {len(self._linhas)}')
+
+    def _filtrar(self, texto):
+        t = (texto or '').lower()
+        if not t:
+            self._preencher(self._linhas); return
+        self._preencher([l for l in self._linhas if any(t in str(x).lower() for x in l)])
+
+
+class DialogLogin(QtWidgets.QDialog):
+    """Tela de login: usuário e senha. Devolve o perfil via self.perfil."""
+    def __init__(self, acessos, pai=None):
+        super().__init__(pai)
+        self.acessos = acessos
+        self.perfil = None
+        self.setWindowTitle('WMC Vendas — Entrar')
+        self.setStyleSheet(QSS); self.setMinimumWidth(360)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(22, 20, 22, 20); v.setSpacing(12)
+        if os.path.exists(LOGO):
+            lg = QtWidgets.QLabel(); lg.setAlignment(QtCore.Qt.AlignCenter)
+            lg.setPixmap(QtGui.QPixmap(LOGO).scaledToHeight(40, QtCore.Qt.SmoothTransformation))
+            v.addWidget(lg)
+        t = QtWidgets.QLabel('Entrar no WMC Vendas'); t.setAlignment(QtCore.Qt.AlignCenter)
+        t.setStyleSheet(f'color:{MARINHO};font-size:16px;font-weight:800'); v.addWidget(t)
+        self.ed_user = QtWidgets.QLineEdit(); self.ed_user.setPlaceholderText('Usuário')
+        self.ed_pass = QtWidgets.QLineEdit(); self.ed_pass.setPlaceholderText('Senha')
+        self.ed_pass.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.ed_pass.returnPressed.connect(self._entrar)
+        v.addWidget(self.ed_user); v.addWidget(self.ed_pass)
+        self.erro = QtWidgets.QLabel(''); self.erro.setStyleSheet('color:#b91c1c;font-size:12px'); v.addWidget(self.erro)
+        b = QtWidgets.QPushButton('Entrar'); b.clicked.connect(self._entrar); v.addWidget(b)
+        self.ed_user.setFocus()
+
+    def _entrar(self):
+        p = self.acessos.login(self.ed_user.text(), self.ed_pass.text())
+        if p is None:
+            self.erro.setText('Usuário ou senha inválidos.')
+            return
+        self.perfil = p
+        self.accept()
+
+
+class TelaMenu(QtWidgets.QMainWindow):
+    """Tela inicial com os módulos, igual ao menu do app do celular."""
+    def __init__(self, perfil=None):
+        super().__init__()
+        self.cat = Catalogo()
+        self.regras = Regras()
+        self.perfil = perfil
+        self._janelas = []  # mantém referência das janelas abertas
+        self.setWindowTitle('WMC Vendas (Freedom)')
+        self.resize(720, 560); self.setStyleSheet(QSS)
+        central = QtWidgets.QWidget(); central.setObjectName('fundo'); self.setCentralWidget(central)
+        v = QtWidgets.QVBoxLayout(central); v.setContentsMargins(20, 20, 20, 20); v.setSpacing(14)
+
+        faixa = QtWidgets.QFrame(); faixa.setObjectName('faixa')
+        h = QtWidgets.QHBoxLayout(faixa); h.setContentsMargins(18, 14, 18, 14)
+        if os.path.exists(LOGO):
+            lg = QtWidgets.QLabel(); lg.setPixmap(QtGui.QPixmap(LOGO).scaledToHeight(38, QtCore.Qt.SmoothTransformation))
+            h.addWidget(lg); h.addSpacing(12)
+        col = QtWidgets.QVBoxLayout(); col.setSpacing(0)
+        t = QtWidgets.QLabel('WMC Vendas'); t.setStyleSheet('font-size:20px;font-weight:800')
+        s = QtWidgets.QLabel(f'Escolha um módulo  ·  {self._data_dados()}'); s.setStyleSheet('color:#7b879e;font-size:12px')
+        if 'desatualizados' in s.text():
+            s.setStyleSheet('color:#b91c1c;font-size:12px;font-weight:700')
+        col.addWidget(t); col.addWidget(s); h.addLayout(col); h.addStretch()
+        if self.perfil:
+            quem = QtWidgets.QLabel(f"👤 {self.perfil.nome}"
+                                    f"{'  ·  todos os vendedores' if self.perfil.todos else ''}")
+            quem.setStyleSheet(f'color:{MARINHO};font-weight:700'); h.addWidget(quem)
+        v.addWidget(faixa)
+
+        # vendedor padrão
+        card_v = QtWidgets.QFrame(); card_v.setProperty('class', 'card')
+        hv = QtWidgets.QHBoxLayout(card_v); hv.setContentsMargins(16, 12, 16, 12)
+        hv.addWidget(QtWidgets.QLabel('Vendedor padrão:'))
+        self.cb_vendedor = QtWidgets.QComboBox(); self.cb_vendedor.setMinimumWidth(260)
+        popular_vendedores(self.cb_vendedor, self.cat, self.perfil, texto_vazio='— escolher no pedido —')
+        hv.addWidget(self.cb_vendedor); hv.addStretch()
+        if self.perfil and self.perfil.tipo == 'proprio' and self.cb_vendedor.count() == 2:
+            self.cb_vendedor.setCurrentIndex(1)  # só um vendedor permitido: já seleciona
+        v.addWidget(card_v)
+
+        # grade de módulos
+        grade = QtWidgets.QGridLayout(); grade.setSpacing(12)
+        grade.addWidget(self._modulo('🧾', 'Pedidos', 'Lançar pedidos', self._abrir_pedidos), 0, 0)
+        grade.addWidget(self._modulo('👤', 'Clientes', 'Consultar clientes', self._abrir_clientes), 0, 1)
+        grade.addWidget(self._modulo('📦', 'Produtos', 'Consultar produtos', self._abrir_produtos), 1, 0)
+        grade.addWidget(self._modulo('📝', 'Orçamentos', 'Meus orçamentos · novo · virar pedido', self._abrir_orcamento), 1, 1)
+        v.addLayout(grade); v.addStretch()
+        rodape = QtWidgets.QLabel(f'versão {VERSAO}'); rodape.setStyleSheet('color:#a3adbf;font-size:11px')
+        rodape.setAlignment(QtCore.Qt.AlignRight); v.addWidget(rodape)
+
+        # interruptor remoto: confere a cada 10 min; bloqueado -> avisa e fecha tudo
+        self._t_controle = QtCore.QTimer(self); self._t_controle.setInterval(10 * 60 * 1000)
+        self._t_controle.timeout.connect(self._conferir_controle); self._t_controle.start()
+
+    def _conferir_controle(self):
+        controle.conferir()
+        motivo = controle.estado(self.perfil.usuario if self.perfil else None)
+        if motivo:
+            self._t_controle.stop()
+            aviso_bloqueio(motivo, self)
+            QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+
+    @staticmethod
+    def _data_dados():
+        """'dados de dd/mm/aaaa hh:mm' (atualização automática); avisa se tiver mais de 2 dias."""
+        cam = os.path.join(BASE, 'dados', 'ultima_atualizacao.txt')
+        try:
+            txt = open(cam, encoding='utf-8').read().strip()
+            from datetime import datetime
+            idade = (datetime.now() - datetime.strptime(txt, '%d/%m/%Y %H:%M')).days
+        except Exception:
+            return 'data dos dados desconhecida'
+        return f'⚠ dados desatualizados ({txt})' if idade >= 2 else f'dados de {txt}'
+
+    def _modulo(self, emoji, titulo, desc, cb):
+        b = QtWidgets.QPushButton()
+        b.setCursor(QtCore.Qt.PointingHandCursor); b.setMinimumHeight(110)
+        b.setStyleSheet(
+            f"QPushButton{{background:#fff;border:1px solid #e1e7ef;border-radius:14px;text-align:left;padding:16px}}"
+            f"QPushButton:hover{{border:2px solid {ROSA};background:#fff}}")
+        lay = QtWidgets.QVBoxLayout(b); lay.setContentsMargins(6, 6, 6, 6); lay.setSpacing(3)
+        e = QtWidgets.QLabel(emoji); e.setStyleSheet('font-size:30px')
+        tt = QtWidgets.QLabel(titulo); tt.setStyleSheet(f'color:{MARINHO};font-size:17px;font-weight:800')
+        dd = QtWidgets.QLabel(desc); dd.setStyleSheet('color:#7b879e;font-size:12px')
+        lay.addWidget(e); lay.addWidget(tt); lay.addWidget(dd)
+        b.clicked.connect(cb)
+        return b
+
+    def _vend(self):
+        return self.cb_vendedor.currentData()
+
+    def _abrir_janela(self, modo, bruto=None, orc_numero=None, cliente=None, produto=None):
+        """Abre a tela de pedido/orçamento; opcionalmente já carregada (orçamento, cliente ou produto)."""
+        j = Janela(self.cat, self.regras, vendedor_padrao=self._vend(), modo=modo, perfil=self.perfil)
+        if bruto:
+            j.carregar(bruto, orc_numero)
+        if cliente:
+            cli = self.cat.cliente(cliente)
+            j.ed_cliente.setText(f"{cliente} — {cli.get('NOME')}" if cli else str(cliente))
+        if produto:
+            j.ed_prod.setText(str(produto)); j.ed_prod.setFocus()
+        self._janelas.append(j); j.show(); j.raise_()
+        return j
+
+    def _abrir_pedidos(self):
+        self._abrir_janela('pedido')
+
+    def _abrir_orcamento(self):
+        if not getattr(self, '_tela_orc', None):
+            self._tela_orc = TelaOrcamentos(self)
+        self._tela_orc.show(); self._tela_orc.raise_()
+
+    def _abrir_orcamento_novo(self):
+        self._abrir_janela('orcamento')
+
+    def _ficha_cliente(self, cod):
+        cli = self.cat.cliente(cod)
+        if not cli:
+            return
+        lst = self.cat.lista_do_cliente(cod)
+        vend = self.cat.vendedor(cli.get('CODVENDEDOR')) or {}
+        cp = (self.cat.cpagtos or {}).get(str(cli.get('CODCPAGTO') or '')) or cli.get('CODCPAGTO') or '—'
+        po = (self.cat.portadores or {}).get(str(cli.get('CODPORTADOR') or '')) or cli.get('CODPORTADOR') or '—'
+        orcs = [o for o in orc_mod.listar(self.perfil) if str(o.get('cliente')) == str(cod) and o.get('status') != 'virou_pedido']
+        linhas = [('Código', cli.get('CODCLIENTE')), ('UF', cli.get('UF') or '?'),
+                  ('Situação', 'Ativo' if str(cli.get('SITUACAO') or 'A') == 'A' else 'Inativo'),
+                  ('Financeiro', '⛔ bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else 'liberado'),
+                  ('Lista de preço', self.cat.nome_lista(lst) if lst else '— (usa preço de venda do sistema)'),
+                  ('Condição de pagamento', cp), ('Portador', po),
+                  ('Vendedor do cadastro', vend.get('NOME') or cli.get('CODVENDEDOR') or '—'),
+                  ('Exige OC', 'sim' if cli.get('EXIGIR_OC') == 'T' else 'não'),
+                  ('Orçamentos em aberto', ', '.join(o['numero'] for o in orcs) or 'nenhum')]
+        DialogDetalhe(f"👤 {cli.get('NOME')}", linhas,
+                      [('📝 Novo orçamento', lambda: self._abrir_janela('orcamento', cliente=cod)),
+                       ('🧾 Novo pedido', lambda: self._abrir_janela('pedido', cliente=cod))], self).exec()
+
+    def _ficha_produto(self, cod):
+        p = self.cat.produto(cod)
+        if not p:
+            return
+        dec = self.regras.empresa('', ncm=p.get('COD_NCM'), codgrupo=p.get('CODGRUPO'), codfamilia=p.get('CODFAMILIA'))
+        promo = self.cat.promocao_do_item(cod, None, None)  # só as que valem para todos
+        promos = [f"{promo[0]}: {real(promo[1])}"] if promo else []
+        por_uf = []
+        for uf in ('PR', 'SP', 'SC', 'RS', 'RJ', 'CE'):
+            d = self.regras.empresa(uf, ncm=p.get('COD_NCM'), codgrupo=p.get('CODGRUPO'), codfamilia=p.get('CODFAMILIA'))
+            por_uf.append(f"{uf}→{d['empresa']}")
+        linhas = [('Código', cod), ('Unidade', p.get('UN') or '—'), ('NCM', p.get('COD_NCM') or '—'),
+                  ('Categoria', dec['categoria']),
+                  ('Preço de venda', real(_f(p.get('PRECOVENDA')) or 0)),
+                  ('Preço mínimo', real(_f(p.get('PRECOMINIMO')) or 0)),
+                  ('Preço máximo', real(_f(p.get('PRECOMAXIMO')) or 0)),
+                  ('Estoque', f"{_f(p.get('ESTOQUEATUAL')) or 0:.0f}"),
+                  ('Empresa por UF', '  '.join(por_uf)),
+                  ('Promoções vigentes', '; '.join(promos) or 'nenhuma')]
+        DialogDetalhe(f"📦 {p.get('PRODUTO')}", linhas,
+                      [('🧾 Novo pedido com este produto', lambda: self._abrir_janela('pedido', produto=cod))], self).exec()
+
+    def _abrir_clientes(self):
+        linhas = []
+        for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+            if str(cli.get('SITUACAO') or 'A') == 'I':
+                continue
+            lst = self.cat.lista_do_cliente(c)
+            linhas.append((c, cli.get('NOME'), cli.get('UF') or '?',
+                           self.cat.nome_lista(lst) if lst else '—',
+                           'bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else 'ok'))
+        w = TelaConsulta('Clientes', ['Código', 'Nome', 'UF', 'Lista de preço', 'Financeiro'], linhas, self,
+                         ao_abrir=self._ficha_cliente)
+        self._janelas.append(w); w.show()
+
+    def _abrir_produtos(self):
+        linhas = []
+        for cod, p in sorted(self.cat.produtos.items(), key=lambda kv: (kv[1].get('PRODUTO') or '')):
+            dec = self.regras.empresa('', ncm=p.get('COD_NCM'), codgrupo=p.get('CODGRUPO'), codfamilia=p.get('CODFAMILIA'))
+            pv = _f(p.get('PRECOVENDA')) or 0; est = _f(p.get('ESTOQUEATUAL')) or 0
+            linhas.append((cod, p.get('PRODUTO'), dec['categoria'], real(pv), f'{est:.0f}', p.get('COD_NCM') or ''))
+        w = TelaConsulta('Produtos', ['Código', 'Produto', 'Categoria', 'Preço tabela', 'Estoque', 'NCM'], linhas, self,
+                         ao_abrir=self._ficha_produto)
+        self._janelas.append(w); w.show()
+
+
+def aviso_bloqueio(motivo, pai=None):
+    QtWidgets.QMessageBox.critical(pai, 'WMC Vendas desativado', f'{motivo}\n\nFale com o administrador.')
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    app.setWindowIcon(QtGui.QIcon(LOGO) if os.path.exists(LOGO) else QtGui.QIcon())
+    controle.conferir(forcar=True)          # interruptor remoto (controle.json no GitHub)
+    motivo = controle.estado()
+    if motivo:
+        aviso_bloqueio(motivo); return
+    acessos = Acessos()
+    perfil = None
+    if acessos.existe():
+        login = DialogLogin(acessos)
+        if login.exec() != QtWidgets.QDialog.Accepted:
+            return  # cancelou o login
+        perfil = login.perfil
+        motivo = controle.estado(perfil.usuario)
+        if motivo:
+            aviso_bloqueio(motivo); return
+    # sem planilha de acessos ainda: entra sem restrição (configure acessos/Acessos.xlsx)
+    m = TelaMenu(perfil); m.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()

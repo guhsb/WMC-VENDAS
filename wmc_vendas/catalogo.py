@@ -1,0 +1,274 @@
+# -*- coding: utf-8 -*-
+"""Catálogo de produtos e clientes para o lançador.
+
+Hoje lê da réplica (só leitura) e guarda um cache em dados/*.json, para o teste
+rodar rápido sem depender do banco. No programa final, o catálogo virá da
+sincronização por vendedor (importar2 do WMC); a interface de consulta é a mesma.
+"""
+import json
+import os
+import re
+import sys
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DADOS = os.path.join(BASE, 'dados')
+
+# sufixos de nome que indicam a empresa (para agrupar "a mesma pessoa")
+_SUFIXO = re.compile(
+    r'\b(FILIAL|FREEDOM|CABLE\s*BOX|CB\s*FREEDOM|MATRIZ|CELULARES?|TECH|LTDA|DISTRIBUICAO|'
+    r'SP|RS|SC|RJ|CE|PR|MT|MG|BA|PE)\b', re.I)
+
+
+def nome_base(nome):
+    """Nome da pessoa sem o sufixo da empresa (ex. 'MATEUS FILIAL SC' -> 'MATEUS')."""
+    return re.sub(r'\s+', ' ', _SUFIXO.sub('', nome or '')).strip().upper()
+
+
+def _consultar(sql):
+    """Conexão só-leitura com charset NONE: evita erro de transliteração em cadastros
+    com caractere fora do padrão; bytes de texto viram str (cp1252, tolerante)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(BASE), 'auditoria-fiscal'))
+    import firebirdsql
+    from config import carregar_env
+    env = carregar_env()
+    con = firebirdsql.connect(
+        host=env['FB_HOST'], port=int(env['FB_PORT']), database=env['FB_DATABASE'],
+        user=env['FB_USER'], password=env['FB_PASSWORD'], charset='ISO8859_1',
+        isolation_level=firebirdsql.ISOLATION_LEVEL_READ_COMMITED_RO)
+    cur = con.cursor()
+    cur.execute(sql)
+    cols = [d[0].strip() for d in cur.description]
+    out = []
+    for row in cur.fetchall():
+        d = {}
+        for k, v in zip(cols, row):
+            if isinstance(v, (bytes, bytearray)):
+                v = v.decode('cp1252', errors='replace')
+            if isinstance(v, str):
+                # veio como latin-1; o conteúdo real é cp1252 -> reinterpreta
+                v = v.encode('latin-1', errors='replace').decode('cp1252', errors='replace').strip()
+            d[k] = v
+        out.append(d)
+    return out
+
+
+def gerar_cache():
+    """Baixa produtos e clientes da réplica para dados/*.json."""
+    os.makedirs(DADOS, exist_ok=True)
+    produtos = _consultar("""
+        select p.CODPRODUTO, p.PRODUTO, cf.COD_NCM, p.CODGRUPO, p.CODFAMILIA, p.UN,
+               p.PRECOVENDA, p.PRECOMINIMO, p.PRECOMAXIMO, p.ESTOQUEATUAL, p.SITUACAO
+        from PRODUTOS p left join CLASSFISCAL cf on cf.CODCLASSFISCAL=p.CODCLASSFISCAL
+        where p.SITUACAO='A'""")
+    for r in produtos:
+        r['COD_NCM'] = (r.get('COD_NCM') or '').replace('.', '').strip()
+    _salvar('produtos.json', produtos, 'CODPRODUTO')
+
+    clientes = _consultar("""
+        select c.CODCLIENTE, c.NOME, c.SITUACAO, c.STATUS_FINAN, c.CODCPAGTO, c.CODPORTADOR,
+               c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO,
+               ci.UF, c.ID
+        from CLIENTES c left join CIDADES ci on ci.CODCIDADE=c.CODCIDADE""")
+    _salvar('clientes.json', clientes, 'CODCLIENTE')
+
+    vendedores = _consultar("""
+        select CODVENDEDOR, NOME, CODEMPRESA, SITUACAO, SERIAL, CODSUPERVISOR
+        from VENDEDORES where SITUACAO='A' order by NOME""")
+    _salvar('vendedores.json', vendedores, 'CODVENDEDOR')
+
+    # listas de preço: nome de cada lista
+    listas = _consultar("select CODLISTA, DESCRICAO from LISTAPRECOS where SITUACAO='A'")
+    mapa_listas = {str(l['CODLISTA']): (l.get('DESCRICAO') or '').strip() for l in listas}
+    _dump('listas.json', mapa_listas)
+
+    # preço de cada produto em cada lista -> {codlista: {codproduto: preco}}
+    precos = _consultar("""select CODLISTA, CODPRODUTO, PRECO from PROD_LISTAPRECOS
+                           where PRECO is not null and CODLISTA is not null""")
+    por_lista = {}
+    for p in precos:
+        por_lista.setdefault(str(p['CODLISTA']), {})[str(p['CODPRODUTO']).strip()] = float(p['PRECO'])
+    _dump('precos_lista.json', por_lista)
+
+    # lista de cada cliente: 1º o histórico (o que ele usou de fato); senão a lista da REDE dele
+    peds = _consultar("""select CODCLIENTE, CODLISTA, NROPEDIDO from PEDIDOS
+                         where CODLISTA is not null and CODCLIENTE is not null""")
+    ult = {}
+    for r in peds:
+        c = str(r['CODCLIENTE']); nro = r['NROPEDIDO'] or 0
+        if c not in ult or nro > ult[c][1]:
+            ult[c] = (int(r['CODLISTA']), nro)
+
+    def _norm(s):
+        return ' '.join((s or '').replace('\xa0', ' ').strip().upper().split())
+    listas_por_nome = {_norm(nome): int(cod) for cod, nome in mapa_listas.items()}
+    redes = {str(r['CODREDE']): _norm(r.get('DESCRICAO'))
+             for r in _consultar("select CODREDE, DESCRICAO from REDES")}
+    cli_lista = {}
+    for cli in clientes:
+        cc = str(cli['CODCLIENTE'])
+        if cc in ult:
+            cli_lista[cc] = ult[cc][0]
+        else:
+            rede_nome = redes.get(str(cli.get('CODREDE')))
+            if rede_nome and rede_nome in listas_por_nome:
+                cli_lista[cc] = listas_por_nome[rede_nome]
+    _dump('cliente_lista.json', cli_lista)
+
+    # --- promoções vigentes hoje (preço especial com período e regras de quem tem direito) ---
+    proms = _consultar("""select NROPROMOCAO, DESCRICAO, DATAINICIAL, DATAFINAL
+                          from PROMOCOES where DATAINICIAL<=current_date and DATAFINAL>=current_date""")
+    vig = {str(p['NROPROMOCAO']): (p.get('DESCRICAO') or '').strip() for p in proms}
+    pprods = _consultar("""select pp.NROPROMOCAO, pp.CODPRODUTO, pp.VALORPROMOCAO
+        from PROMOCOES_PRODS pp join PROMOCOES p on p.NROPROMOCAO=pp.NROPROMOCAO
+        where p.DATAINICIAL<=current_date and p.DATAFINAL>=current_date and pp.VALORPROMOCAO is not null""")
+    promo_prods = {}
+    for r in pprods:
+        promo_prods.setdefault(str(r['NROPROMOCAO']), {})[str(r['CODPRODUTO']).strip()] = float(r['VALORPROMOCAO'])
+    # elegibilidade: quem tem direito a cada promoção
+    cli_rules = _consultar("""select pc.NROPROMOCAO, pc.CODCLIENTE, pc.CODREDE, pc.CODVENDEDOR, pc.CODSEGMENTO, pc.UF
+        from PROMOCOES_CLI pc join PROMOCOES p on p.NROPROMOCAO=pc.NROPROMOCAO
+        where p.DATAINICIAL<=current_date and p.DATAFINAL>=current_date""")
+    vend_rules = _consultar("""select pv.NROPROMOCAO, pv.CODVENDEDOR
+        from PROMOCOES_VEND pv join PROMOCOES p on p.NROPROMOCAO=pv.NROPROMOCAO
+        where p.DATAINICIAL<=current_date and p.DATAFINAL>=current_date""")
+    eleg = {}
+    for np in vig:
+        eleg[np] = {'clientes': [], 'redes': [], 'vendedores': [], 'segmentos': [], 'ufs': []}
+    for r in cli_rules:
+        e = eleg.setdefault(str(r['NROPROMOCAO']), {'clientes': [], 'redes': [], 'vendedores': [], 'segmentos': [], 'ufs': []})
+        if r.get('CODCLIENTE'): e['clientes'].append(int(r['CODCLIENTE']))
+        if r.get('CODREDE'): e['redes'].append(int(r['CODREDE']))
+        if r.get('CODVENDEDOR'): e['vendedores'].append(int(r['CODVENDEDOR']))
+        if r.get('CODSEGMENTO'): e['segmentos'].append(int(r['CODSEGMENTO']))
+        if r.get('UF'): e['ufs'].append(str(r['UF']).strip().upper())
+    for r in vend_rules:
+        e = eleg.setdefault(str(r['NROPROMOCAO']), {'clientes': [], 'redes': [], 'vendedores': [], 'segmentos': [], 'ufs': []})
+        if r.get('CODVENDEDOR'): e['vendedores'].append(int(r['CODVENDEDOR']))
+    _dump('promocoes.json', {'nomes': vig, 'prods': promo_prods, 'eleg': eleg})
+
+    # condições de pagamento (para escolher no pedido)
+    cpag_rows = _consultar("select CODCPAGTO, DESCRICAO from Z_CPAGTO where DESCRICAO is not null")
+    cpagtos = {}
+    for r in cpag_rows:
+        cpagtos[str(r['CODCPAGTO'])] = (r.get('DESCRICAO') or '').strip()
+    _dump('cpagtos.json', cpagtos)
+
+    # portadores (forma de cobrança)
+    port_rows = _consultar("select CODPORTADOR, DESCRICAO from PORTADORES")
+    portadores = {str(r['CODPORTADOR']): (r.get('DESCRICAO') or '').strip() for r in port_rows}
+    _dump('portadores.json', portadores)
+
+    print(f'cache: {len(produtos)} produtos, {len(clientes)} clientes, {len(vendedores)} vendedores, '
+          f'{len(mapa_listas)} listas, {len(precos)} preços de lista, {len(vig)} promoções vigentes, '
+          f'{len(cpagtos)} condições de pagamento em {DADOS}')
+
+
+def _dump(nome, obj):
+    with open(os.path.join(DADOS, nome), 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False)
+
+
+def _salvar(nome, linhas, chave):
+    # converte não-serializáveis (datas) para texto
+    def limpa(v):
+        return v if isinstance(v, (str, int, float, type(None))) else str(v)
+    mapa = {str(l[chave]).strip(): {k: limpa(v) for k, v in l.items()} for l in linhas}
+    with open(os.path.join(DADOS, nome), 'w', encoding='utf-8') as f:
+        json.dump(mapa, f, ensure_ascii=False)
+
+
+class Catalogo:
+    def __init__(self):
+        self.produtos = self._ler('produtos.json')
+        self.clientes = self._ler('clientes.json')
+        self.vendedores = self._ler('vendedores.json', obrigatorio=False)
+        self.listas = self._ler('listas.json', obrigatorio=False)          # {codlista: nome}
+        self.cpagtos = self._ler('cpagtos.json', obrigatorio=False)        # {cod: descrição}
+        self.portadores = self._ler('portadores.json', obrigatorio=False)  # {cod: descrição}
+        self.precos_lista = self._ler('precos_lista.json', obrigatorio=False)  # {codlista: {prod: preco}}
+        self.cliente_lista = self._ler('cliente_lista.json', obrigatorio=False)  # {cliente: codlista}
+        self.promocoes = self._ler('promocoes.json', obrigatorio=False) or {'nomes': {}, 'prods': {}, 'eleg': {}}
+        self._indexar_vendedores()
+
+    @staticmethod
+    def _ler(nome, obrigatorio=True):
+        caminho = os.path.join(DADOS, nome)
+        if not os.path.exists(caminho):
+            if not obrigatorio:
+                return {}
+            raise FileNotFoundError(
+                f'Falta o cache {nome}. Rode: python -c "from wmc_vendas.catalogo import gerar_cache; gerar_cache()"')
+        with open(caminho, encoding='utf-8') as f:
+            return json.load(f)
+
+    def _indexar_vendedores(self):
+        """Agrupa 'a mesma pessoa' entre empresas, pelo nome base.
+        self.pessoa_de[cod] = nome base ; self.pessoas[base] = {empresa: cod}."""
+        self.pessoa_de = {}
+        self.pessoas = {}
+        for cod, v in self.vendedores.items():
+            base = nome_base(v.get('NOME'))
+            emp = v.get('CODEMPRESA')
+            self.pessoa_de[str(cod)] = base
+            self.pessoas.setdefault(base, {})
+            # se a pessoa já tem código nessa empresa, mantém o primeiro (ambiguidade p/ o usuário ajustar)
+            self.pessoas[base].setdefault(emp, int(cod))
+
+    def produto(self, cod):
+        return self.produtos.get(str(cod).strip())
+
+    def cliente(self, cod):
+        return self.clientes.get(str(cod).strip())
+
+    def vendedor(self, cod):
+        return self.vendedores.get(str(cod).strip())
+
+    def lista_do_cliente(self, cod):
+        """Código da lista de preço que o cliente costuma usar (do histórico), ou None."""
+        return self.cliente_lista.get(str(cod).strip())
+
+    def nome_lista(self, codlista):
+        return self.listas.get(str(codlista).strip(), f'Lista {codlista}')
+
+    def preco_na_lista(self, codproduto, codlista):
+        """Preço do produto na lista dada, ou None se o produto não está na lista."""
+        if codlista is None:
+            return None
+        return self.precos_lista.get(str(codlista).strip(), {}).get(str(codproduto).strip())
+
+    def promocao_do_item(self, codproduto, cliente=None, codvendedor=None):
+        """Promoção vigente aplicável ao item, respeitando quem tem direito.
+        Devolve (nome, valor) ou None. 'cliente' é o dict do cliente (p/ rede/segmento/UF)."""
+        cod = str(codproduto).strip()
+        cli = cliente or {}
+        for np, prods in self.promocoes.get('prods', {}).items():
+            if cod not in prods:
+                continue
+            e = self.promocoes.get('eleg', {}).get(np, {})
+            tem_regra = any(e.get(k) for k in ('clientes', 'redes', 'vendedores', 'segmentos', 'ufs'))
+            if tem_regra:
+                ok = (
+                    (cli.get('CODCLIENTE') and int(cli['CODCLIENTE']) in e.get('clientes', [])) or
+                    (cli.get('CODREDE') and int(cli['CODREDE']) in e.get('redes', [])) or
+                    (codvendedor and int(codvendedor) in e.get('vendedores', [])) or
+                    (cli.get('CODSEGMENTO') and int(cli['CODSEGMENTO']) in e.get('segmentos', [])) or
+                    (cli.get('UF') and str(cli['UF']).upper() in e.get('ufs', [])))
+                if not ok:
+                    continue
+            return self.promocoes.get('nomes', {}).get(np, f'Promoção {np}'), prods[cod]
+        return None
+
+    def vendedor_na_empresa(self, cod, empresa):
+        """Código do mesmo vendedor na empresa dada (ex. 258 na empresa 8 -> 259).
+        Devolve o próprio cod se já for dessa empresa; None se a pessoa não tem cadastro lá."""
+        v = self.vendedor(cod)
+        if v and v.get('CODEMPRESA') == empresa:
+            return int(cod)
+        base = self.pessoa_de.get(str(cod))
+        if base is None:
+            return None
+        return self.pessoas.get(base, {}).get(empresa)
+
+
+if __name__ == '__main__':
+    gerar_cache()

@@ -1,0 +1,13 @@
+# NADA SENSIVEL NO GITHUB
+# dados: clientes, seriais dos vendedores, pedidos enviados, orcamentos
+dados/
+# senhas dos logins (planilha + gerador com o padrao de senha)
+acessos/
+# testes e analises: serial do celular e capturas de pedidos reais
+testes/
+docs/
+__pycache__/
+*.pyc
+build/
+dist/
+*.log
