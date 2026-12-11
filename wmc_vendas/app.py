@@ -48,9 +48,11 @@ QListWidget::item:hover {{ background:#f0f3f9; }}
 QListWidget::indicator {{ width:19px; height:19px; }}
 QListWidget::indicator:unchecked {{ border:2px solid #cdd6e4; border-radius:5px; background:#fff; }}
 QListWidget::indicator:checked {{ border:2px solid {ROSA}; border-radius:5px; background:{ROSA}; }}
-QScrollBar:vertical {{ background:#eef2f7; width:12px; margin:0; border-radius:6px; }}
-QScrollBar::handle:vertical {{ background:#cdd6e4; border-radius:6px; min-height:30px; }}
+QScrollBar:vertical {{ background:#e1e7ef; width:14px; margin:0; border-radius:7px; }}
+QScrollBar::handle:vertical {{ background:#8a97ad; border-radius:7px; min-height:40px; }}
+QScrollBar::handle:vertical:hover {{ background:#5d6b85; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background:transparent; }}
 QFrame.card {{ background:#fff; border:1px solid #e1e7ef; border-radius:14px; }}
 QLabel.rot {{ color:#7b879e; font-weight:700; font-size:11px; }}
 QLabel.sec {{ color:{MARINHO}; font-weight:800; font-size:14px; }}
@@ -131,7 +133,8 @@ class Janela(QtWidgets.QMainWindow):
         self.itens = []
         titulo = 'Orçamento' if modo == 'orcamento' else 'Pedidos'
         self.setWindowTitle(f'WMC Vendas — {titulo} (Freedom)')
-        self.resize(1040, 760)
+        tela = QtGui.QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1040, tela.width() - 40), min(760, tela.height() - 60))
         self.setStyleSheet(QSS)
         self._montar()
         self._atalhos()
@@ -145,14 +148,26 @@ class Janela(QtWidgets.QMainWindow):
     def _montar(self):
         central = QtWidgets.QWidget(); central.setObjectName('fundo')
         self.setCentralWidget(central)
-        raiz = QtWidgets.QVBoxLayout(central); raiz.setContentsMargins(16, 16, 16, 16); raiz.setSpacing(12)
+        externo = QtWidgets.QVBoxLayout(central); externo.setContentsMargins(0, 0, 0, 0); externo.setSpacing(0)
+        # tudo (menos a barra do total) fica numa área que ROLA quando a janela é pequena
+        rolagem = QtWidgets.QScrollArea(); rolagem.setWidgetResizable(True)
+        rolagem.setFrameShape(QtWidgets.QFrame.NoFrame)
+        rolagem.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        rolagem.setStyleSheet('QScrollArea{background:#eef2f7;border:0}')
+        miolo = QtWidgets.QWidget(); miolo.setObjectName('fundo')
+        raiz = QtWidgets.QVBoxLayout(miolo); raiz.setContentsMargins(16, 16, 16, 8); raiz.setSpacing(12)
         raiz.addWidget(self._faixa())
         raiz.addWidget(self._cabecalho())
         raiz.addWidget(self._mais_opcoes())
         raiz.addWidget(self._bloco_itens(), 1)
         self.box_aviso = self._aviso(); raiz.addWidget(self.box_aviso)
         raiz.addWidget(self._acoes())
-        raiz.addWidget(self._totais())
+        rolagem.setWidget(miolo)
+        externo.addWidget(rolagem, 1)
+        baixo = QtWidgets.QWidget(); baixo.setObjectName('fundo')
+        lb = QtWidgets.QVBoxLayout(baixo); lb.setContentsMargins(16, 4, 16, 12)
+        lb.addWidget(self._totais())
+        externo.addWidget(baixo)
 
     def _acoes(self):
         w = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(10)
@@ -371,6 +386,7 @@ class Janela(QtWidgets.QMainWindow):
         self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.tab.cellDoubleClicked.connect(self._editar_preco)  # duplo-clique muda o preço
+        self.tab.setMinimumHeight(260)   # sempre mostra umas 6 linhas; janela pequena = rola a tela
         v.addWidget(self.tab, 1)
         dica = QtWidgets.QLabel('Dica: dê duplo-clique num item para mudar o preço à mão.')
         dica.setStyleSheet('color:#7b879e;font-size:11.5px'); v.addWidget(dica)
