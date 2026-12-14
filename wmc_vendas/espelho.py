@@ -160,7 +160,7 @@ def gerar(orc, cat, caminho=None, validade_dias=15, regras=None):
   <div class="dados">
     <div class="bloco"><div class="rot">Cliente</div>
       <div><b>{_esc(cli.get('NOME') or orc.get('cliente_nome'))}</b></div>
-      <div class="s">Cód. {_esc(orc.get('cliente'))}{(' · ' + _esc(local)) if local else ''}</div></div>
+      <div class="s">Cód. {_esc(orc.get('cliente'))}{(' · CNPJ ' + _esc(cli.get('CNPJ').strip())) if (cli.get('CNPJ') or '').strip() else ''}{(' · ' + _esc(local)) if local else ''}</div></div>
     <div class="bloco"><div class="rot">Vendedor</div><div>{_esc(vend.get('NOME') or '—')}</div></div>
     <div class="bloco"><div class="rot">Condição de pagamento</div><div>{_esc(cpag or '—')}</div></div>
     <div class="bloco"><div class="rot">Validade da proposta</div><div>{val}</div></div>

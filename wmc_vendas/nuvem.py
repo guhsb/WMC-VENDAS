@@ -192,6 +192,40 @@ def publicar_se_tabelas_mudaram():
     return True
 
 
+WORKFLOW_DADOS = 'atualizar-dados.yml'   # robô no repo privado (gera os dados a partir do banco)
+
+
+def versao_dados():
+    """Marca da última publicação dos dados (muda quando o robô publica)."""
+    a = next((a for a in _release().get('assets', []) if a['name'] == ASSET_DADOS), None)
+    return f"{a['id']}|{a['updated_at']}" if a else ''
+
+
+def disparar_robo():
+    """Pede ao GitHub uma rodada do robô de dados AGORA (o agendado atrasa/pula).
+    Precisa do token com 'Actions: Read and write' no repo de dados."""
+    r = _req('POST', f'{API}/repos/{_repo()}/actions/workflows/{WORKFLOW_DADOS}/dispatches',
+             headers=_h(), json={'ref': 'main'})
+    if r.status_code != 204:
+        raise ErroNuvem(f'o robô não aceitou o pedido (HTTP {r.status_code})')
+
+
+def esperar_dados_novos(antes, limite=420, passo=15):
+    """Espera o robô publicar (marca diferente de 'antes'). True = chegou; False = passou do limite."""
+    import time
+    fim = time.time() + limite
+    while time.time() < fim:
+        time.sleep(passo)
+        try:
+            v = versao_dados()          # vazio = robô no meio da troca do arquivo: espera mais
+            if v and v != antes:
+                time.sleep(3)
+                return True
+        except ErroNuvem:
+            pass
+    return False
+
+
 def baixar_dados(forcar=False):
     """Outros PCs: baixa dados.bin se mudou e abre em %APPDATA%. Devolve 'novo', 'igual'."""
     rel = _release()

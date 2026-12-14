@@ -97,6 +97,7 @@ class Montador:
                 'total_nota': round(liquido + st_tot + fcp_tot, 2),
                 'origem': pb.get('origem'), 'vendedor': vend_emp,
                 'cliente': cod_cli, 'cliente_nome': (cliente or {}).get('NOME', '?'),
+                'cliente_cnpj': str((cliente or {}).get('CNPJ') or '').strip(),
                 'uf': uf, 'empresa': emp, 'empresa_nome': EMPRESAS.get(emp, f'empresa {emp}'),
                 'cpagto': _int(pb.get('cpagto')) or (cliente or {}).get('CODCPAGTO'),
                 'portador': _int(pb.get('portador')) or 2,   # padrão BOLETO (não vem do cadastro)

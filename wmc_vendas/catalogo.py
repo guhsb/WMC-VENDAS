@@ -91,7 +91,7 @@ def gerar_cache():
     clientes = _consultar("""
         select c.CODCLIENTE, c.NOME, c.SITUACAO, c.STATUS_FINAN, c.CODCPAGTO, c.CODPORTADOR,
                c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO, c.CONTRIBUINTE,
-               ci.UF, c.ID
+               ci.UF, c.ID, c.CNPJ, c.FANTASIA
         from CLIENTES c left join CIDADES ci on ci.CODCIDADE=c.CODCIDADE""")
     _salvar('clientes.json', clientes, 'CODCLIENTE')
 
@@ -259,6 +259,19 @@ class Catalogo:
 
     def cliente(self, cod):
         return self.clientes.get(str(cod).strip())
+
+    def cliente_por_cnpj(self, texto):
+        """Código do cliente ATIVO pelo CNPJ/CPF digitado (com ou sem pontuação); None se não achar."""
+        num = ''.join(ch for ch in str(texto or '') if ch.isdigit())
+        if len(num) not in (11, 14):
+            return None
+        if not hasattr(self, '_por_cnpj'):
+            self._por_cnpj = {}
+            for c, v in self.clientes.items():
+                d = ''.join(ch for ch in str(v.get('CNPJ') or '') if ch.isdigit())
+                if d and (d not in self._por_cnpj or str(v.get('SITUACAO') or 'A') != 'I'):
+                    self._por_cnpj[d] = c
+        return self._por_cnpj.get(num)
 
     def vendedor(self, cod):
         return self.vendedores.get(str(cod).strip())

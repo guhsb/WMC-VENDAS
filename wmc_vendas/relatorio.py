@@ -71,6 +71,7 @@ def _card(p, i):
         {selo}
       </div>
       <div class="cli">Cliente <b>{_esc(p['cliente'])}</b> {_esc(p['cliente_nome'])}
+        {('· CNPJ ' + _esc(p['cliente_cnpj'])) if p.get('cliente_cnpj') else ''}
         <span class="uf">{_esc(p['uf'] or '?')}</span> · Vendedor {_esc(p['vendedor'])}</div>
       <div class="emprow"><span class="rotulo">Lançar pela empresa</span>{emp}
         <span class="tot">{_real(p['total'])}</span></div>

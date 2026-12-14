@@ -99,6 +99,26 @@ def fmt_qtde(v):
     return f'{v:.0f}' if v.is_integer() else f'{v:.3f}'.rstrip('0').replace('.', ',')
 
 
+def _norm(t):
+    return ''.join(ch for ch in str(t or '').upper() if ch.isalnum())
+
+
+def cnpj_cli(cli):
+    """CNPJ/CPF do cadastro (já vem formatado do ERP) ou ''."""
+    return str((cli or {}).get('CNPJ') or '').strip()
+
+
+def extra_cli(cli):
+    """' · CNPJ · fantasia' para mostrar junto do nome (fantasia só se for diferente do nome)."""
+    partes = []
+    if cnpj_cli(cli):
+        partes.append(cnpj_cli(cli))
+    fan = str((cli or {}).get('FANTASIA') or '').strip()
+    if fan and _norm(fan) != _norm((cli or {}).get('NOME')):
+        partes.append(fan)
+    return ''.join('  ·  ' + x for x in partes)
+
+
 def _f(v):
     try:
         return float(v)
@@ -435,7 +455,7 @@ class Janela(QtWidgets.QMainWindow):
 
     # --------------------------------------------------------------- dados aux
     def _lista_clientes(self):
-        return [f"{c} — {v.get('NOME')} [{v.get('UF') or '?'}]"
+        return [f"{c} — {v.get('NOME')} [{v.get('UF') or '?'}]{extra_cli(v)}"
                 for c, v in self.cat.clientes.items() if str(v.get('SITUACAO') or 'A') != 'I']
 
     def _lista_produtos(self):
@@ -463,11 +483,17 @@ class Janela(QtWidgets.QMainWindow):
         if not cod:
             self.lbl_cliente.setText('—')
         elif cli is None:
+            achado = self.cat.cliente_por_cnpj(self.ed_cliente.text())   # colou/digitou o CNPJ
+            if achado:
+                v = self.cat.cliente(achado)
+                self.ed_cliente.setText(f"{achado} — {v.get('NOME')} [{v.get('UF') or '?'}]{extra_cli(v)}")
+                return
             self.lbl_cliente.setText('⚠ cliente não encontrado')
         else:
             uf = cli.get('UF') or '?'
             bloq = '  ·  ⛔ financeiro bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else ''
-            self.lbl_cliente.setText(f"✔ {cli.get('NOME')}  ·  {uf}{bloq}")
+            doc = f"  ·  CNPJ {cnpj_cli(cli)}" if cnpj_cli(cli) else ''
+            self.lbl_cliente.setText(f"✔ {cli.get('NOME')}  ·  {uf}{doc}{bloq}")
             self.lbl_cliente.setStyleSheet('color:#067a54' if not bloq else '#b91c1c')
             self._sugerir_lista(cod)
             self._sugerir_cpagto(cli)
@@ -989,6 +1015,7 @@ class DialogConferencia(QtWidgets.QDialog):
                                      f"{p['origem']}</span> &nbsp; {selo}"))
         c.addWidget(QtWidgets.QLabel(
             f"Cliente <b>{p['cliente']}</b> {p['cliente_nome']} "
+            f"{('· CNPJ ' + p['cliente_cnpj'] + ' ') if p.get('cliente_cnpj') else ''}"
             f"<span style='background:#e8edf5;border-radius:5px;padding:1px 6px'>{p['uf'] or '?'}</span> "
             f"· Vendedor <b>{p['vendedor']}</b>"))
         imp = ''
@@ -1045,7 +1072,7 @@ class DialogClientes(QtWidgets.QDialog):
         self.setStyleSheet(QSS)
         v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
         v.addWidget(QtWidgets.QLabel('Marque os clientes que vão receber este mesmo pedido.'))
-        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por nome, código ou UF')
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por nome, código, UF ou CNPJ')
         self.busca.textChanged.connect(self._filtrar); v.addWidget(self.busca)
 
         self.lista = QtWidgets.QListWidget()
@@ -1055,7 +1082,7 @@ class DialogClientes(QtWidgets.QDialog):
         for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (kv[1].get('NOME') or '')):
             if str(cli.get('SITUACAO') or 'A') == 'I':
                 continue
-            txt = f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}"
+            txt = f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}{extra_cli(cli)}"
             it = QtWidgets.QListWidgetItem(txt)
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
             it.setCheckState(QtCore.Qt.Unchecked)
@@ -1629,15 +1656,21 @@ class TelaMenu(QtWidgets.QMainWindow):
                                     f"{'  ·  todos os vendedores' if self.perfil.todos else ''}")
             quem.setStyleSheet(f'color:{MARINHO};font-weight:700')
             cq = QtWidgets.QVBoxLayout(); cq.setSpacing(4); cq.addWidget(quem, 0, QtCore.Qt.AlignRight)
+            lk = QtWidgets.QHBoxLayout(); lk.addStretch()
+            self.b_atualizar = QtWidgets.QPushButton('🔄 Atualizar agora'); self.b_atualizar.setObjectName('sec')
+            self.b_atualizar.setStyleSheet('padding:5px 10px;font-size:12px')
+            self.b_atualizar.setToolTip('Busca agora a versão nova do programa e os dados mais recentes')
+            self.b_atualizar.clicked.connect(self._atualizar_agora)
+            lk.addWidget(self.b_atualizar)
+            if self.acessos and self.acessos.pode_gerenciar(self.perfil):
+                br = QtWidgets.QPushButton('👥 Acessos'); br.setObjectName('sec')
+                br.setStyleSheet('padding:5px 10px;font-size:12px'); br.clicked.connect(self._abrir_acessos)
+                lk.addWidget(br)
             if self.acessos:
-                lk = QtWidgets.QHBoxLayout(); lk.addStretch()
-                if self.acessos.pode_gerenciar(self.perfil):
-                    br = QtWidgets.QPushButton('👥 Acessos'); br.setObjectName('sec')
-                    br.setStyleSheet('padding:5px 10px;font-size:12px'); br.clicked.connect(self._abrir_acessos)
-                    lk.addWidget(br)
                 bt = QtWidgets.QPushButton('🔑 Trocar minha senha'); bt.setObjectName('sec')
                 bt.setStyleSheet('padding:5px 10px;font-size:12px'); bt.clicked.connect(self._trocar_senha)
-                lk.addWidget(bt); cq.addLayout(lk)
+                lk.addWidget(bt)
+            cq.addLayout(lk)
             h.addLayout(cq)
         v.addWidget(faixa)
 
@@ -1681,6 +1714,83 @@ class TelaMenu(QtWidgets.QMainWindow):
         except Exception:
             pass   # sem internet: segue com o que tem
         self._mostrar_data_dados()   # o aviso de "desatualizados" some assim que chegam dados novos
+
+    def _atualizar_agora(self):
+        """Botão: procura versão nova do programa e baixa os dados mais recentes (em 2º plano)."""
+        import threading
+        from . import atualizador
+        res = {}
+
+        def rodar():
+            antes = None
+            if locais.NUVEM:                      # 1) pede ao robô dados fresquinhos do banco
+                res['etapa'] = '⏳ Pedindo dados novos…'
+                try:
+                    antes = nuvem.versao_dados()
+                    nuvem.disparar_robo()
+                except Exception as e:
+                    res['erro_robo'] = str(e); antes = None
+            res['etapa'] = '⏳ Procurando versão nova…'
+            try:                                  # 2) enquanto o robô trabalha, confere a versão
+                res['versao'] = atualizador.verificar_e_baixar()
+            except Exception as e:
+                res['erro_versao'] = str(e)
+            if locais.NUVEM:
+                if antes is not None:             # 3) espera o robô publicar (~1 a 3 min)
+                    res['etapa'] = '⏳ Robô gerando os dados (1 a 3 min)…'
+                    if not nuvem.esperar_dados_novos(antes):
+                        res['robo_demorou'] = True
+                res['etapa'] = '⏳ Baixando os dados…'
+                try:
+                    res['dados'] = nuvem.baixar_dados(forcar=True)
+                except Exception as e:
+                    res['erro_dados'] = str(e)
+            res['fim'] = True
+
+        self.b_atualizar.setEnabled(False); self.b_atualizar.setText('⏳ Atualizando…')
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
+        threading.Thread(target=rodar, daemon=True).start()
+        espera = QtCore.QTimer(self); espera.setInterval(400)
+
+        def conferir():
+            if not res.get('fim'):
+                if res.get('etapa'):
+                    self.b_atualizar.setText(res['etapa'])
+                return
+            espera.stop(); QtWidgets.QApplication.restoreOverrideCursor()
+            self.b_atualizar.setEnabled(True); self.b_atualizar.setText('🔄 Atualizar agora')
+            msgs = []
+            if res.get('erro_robo'):
+                msgs.append('⚠ Não consegui pedir dados novos ao robô — baixei os últimos publicados.')
+            elif res.get('robo_demorou'):
+                msgs.append('⚠ O robô está demorando — baixei os últimos publicados; tente de novo em alguns minutos.')
+            if res.get('dados'):
+                try:
+                    self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
+                    msgs.append(f'✔ Dados atualizados ({self._data_dados()}).')
+                except Exception as e:
+                    msgs.append(f'⚠ Dados baixados, mas não consegui abrir: {e}')
+            elif res.get('erro_dados'):
+                msgs.append(f"⚠ Não consegui baixar os dados: {res['erro_dados']}")
+            self._mostrar_data_dados()
+            if res.get('versao'):
+                r = QtWidgets.QMessageBox.question(
+                    self, 'Atualizar agora', '\n'.join(msgs + [
+                        '', f"Versão nova do programa: {res['versao']} (você está na {VERSAO}).",
+                        'Fechar e abrir a versão nova agora?', 'Pedidos que estiverem abertos e não enviados serão perdidos.']))
+                if r == QtWidgets.QMessageBox.Yes:
+                    if atualizador.aplicar_pendente():
+                        QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+                    else:
+                        QtWidgets.QMessageBox.warning(self, 'Atualizar agora',
+                                                      'Não consegui trocar agora. Feche e abra o programa.')
+                return
+            if res.get('erro_versao'):
+                msgs.append(f"⚠ Não consegui procurar versão nova: {res['erro_versao']}")
+            else:
+                msgs.append(f'✔ O programa já está na versão mais nova ({VERSAO}).')
+            QtWidgets.QMessageBox.information(self, 'Atualizar agora', '\n'.join(msgs))
+        espera.timeout.connect(conferir); espera.start()
 
     def _mostrar_data_dados(self):
         txt = self._data_dados()
@@ -1766,7 +1876,8 @@ class TelaMenu(QtWidgets.QMainWindow):
         cp = (self.cat.cpagtos or {}).get(str(cli.get('CODCPAGTO') or '')) or cli.get('CODCPAGTO') or '—'
         po = (self.cat.portadores or {}).get(str(cli.get('CODPORTADOR') or '')) or cli.get('CODPORTADOR') or '—'
         orcs = [o for o in orc_mod.listar(self.perfil) if str(o.get('cliente')) == str(cod) and o.get('status') != 'virou_pedido']
-        linhas = [('Código', cli.get('CODCLIENTE')), ('UF', cli.get('UF') or '?'),
+        linhas = [('Código', cli.get('CODCLIENTE')), ('CNPJ/CPF', cnpj_cli(cli) or '—'),
+                  ('Nome fantasia', str(cli.get('FANTASIA') or '').strip() or '—'), ('UF', cli.get('UF') or '?'),
                   ('Situação', 'Ativo' if str(cli.get('SITUACAO') or 'A') == 'A' else 'Inativo'),
                   ('Financeiro', '⛔ bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else 'liberado'),
                   ('Lista de preço', self.cat.nome_lista(lst) if lst else '— (usa preço de venda do sistema)'),
@@ -1807,10 +1918,10 @@ class TelaMenu(QtWidgets.QMainWindow):
             if str(cli.get('SITUACAO') or 'A') == 'I':
                 continue
             lst = self.cat.lista_do_cliente(c)
-            linhas.append((c, cli.get('NOME'), cli.get('UF') or '?',
+            linhas.append((c, cli.get('NOME'), cnpj_cli(cli), str(cli.get('FANTASIA') or '').strip(), cli.get('UF') or '?',
                            self.cat.nome_lista(lst) if lst else '—',
                            'bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else 'ok'))
-        w = TelaConsulta('Clientes', ['Código', 'Nome', 'UF', 'Lista de preço', 'Financeiro'], linhas, self,
+        w = TelaConsulta('Clientes', ['Código', 'Nome', 'CNPJ/CPF', 'Fantasia', 'UF', 'Lista de preço', 'Financeiro'], linhas, self,
                          ao_abrir=self._ficha_cliente)
         self._janelas.append(w); w.show()
 
