@@ -926,6 +926,20 @@ class DialogConferencia(QtWidgets.QDialog):
             'Pedidos com erro não são enviados.')
         if resp != QtWidgets.QMessageBox.Yes:
             return
+        # Cable Box / CB Freedom só quando a pessoa escolheu de propósito: confirma de novo (padrão = Não)
+        manuais = [p for p in pend if p.get('empresa') in (1, 4)]
+        if manuais:
+            nomes = ', '.join(sorted({p['empresa_nome'] for p in manuais}))
+            caixa = QtWidgets.QMessageBox(self)
+            caixa.setIcon(QtWidgets.QMessageBox.Warning)
+            caixa.setWindowTitle('Confirme a empresa')
+            caixa.setText(f'{len(manuais)} pedido(s) vão sair pela {nomes}.\n\n'
+                          'Você escolheu essa empresa no topo de propósito?\n'
+                          'Se não, clique em Não, volte e deixe "— deixar o programa decidir —".')
+            caixa.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+            caixa.setDefaultButton(QtWidgets.QMessageBox.No)
+            if caixa.exec() != QtWidgets.QMessageBox.Yes:
+                return
         env = Enviador(self.cat)
         prog = QtWidgets.QProgressDialog('Enviando pedidos…', None, 0, len(pend), self)
         prog.setWindowTitle('Enviando'); prog.setMinimumDuration(0); prog.setValue(0)
@@ -1827,11 +1841,29 @@ def _buscar_versao_2o_plano():
     threading.Thread(target=rodar, daemon=True).start()
 
 
+class _SemRodinha(QtCore.QObject):
+    """A rodinha do mouse NÃO troca caixas de escolha / números / datas: só rola a página.
+    (Rolando a tela, o mouse passava por 'Empresa' e trocava para 1 — CABLE BOX sem a pessoa ver.)
+    O evento vai direto para a área de rolagem da tela; a caixa não recebe nada."""
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Wheel and isinstance(
+                obj, (QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox)):
+            pai = obj.parentWidget()               # repassa a rodinha p/ a área de rolagem da tela
+            while pai is not None and not isinstance(pai, QtWidgets.QAbstractScrollArea):
+                pai = pai.parentWidget()
+            if pai is not None:
+                QtWidgets.QApplication.sendEvent(pai.viewport(), ev)
+            return True
+        return False
+
+
 def main():
     from . import atualizador
     if atualizador.aplicar_pendente():      # versão nova já baixada: trocou o .exe e reabriu
         return
     app = QtWidgets.QApplication(sys.argv)
+    app._sem_rodinha = _SemRodinha(app)
+    app.installEventFilter(app._sem_rodinha)
     app.setWindowIcon(QtGui.QIcon(ICONE) if os.path.exists(ICONE) else QtGui.QIcon())
     # botões das caixas em português (Sim/Não/Cancelar) e visual claro mesmo com Windows escuro
     tr = QtCore.QTranslator(app)

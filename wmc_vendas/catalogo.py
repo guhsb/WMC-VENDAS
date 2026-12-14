@@ -337,6 +337,9 @@ class Catalogo:
         v = self.vendedor(cod)
         if v and v.get('CODEMPRESA') == empresa:
             return int(cod)
+        # cadastro SEM empresa (ex. 284 RESGATE, 217 TRANSFERÊNCIA): código único, vale em todas as empresas
+        if v and v.get('CODEMPRESA') is None and len(self.pessoas.get(base, {})) <= 1:
+            return int(cod)
         if base is None:
             return None
         return self.pessoas.get(base, {}).get(empresa)
