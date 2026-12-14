@@ -413,7 +413,11 @@ class Janela(QtWidgets.QMainWindow):
         self.lbl_itens = QtWidgets.QLabel('0 itens'); self.lbl_itens.setStyleSheet('font-size:14px;font-weight:700')
         self.lbl_qtde = QtWidgets.QLabel('Qtde 0'); self.lbl_qtde.setStyleSheet('font-size:14px')
         self.lbl_total = QtWidgets.QLabel('R$ 0,00'); self.lbl_total.setStyleSheet('font-size:22px;font-weight:800')
+        # produtos + ICMS-ST/FCP-ST (só aparece quando o pedido tem ST)
+        self.lbl_st = QtWidgets.QLabel(''); self.lbl_st.setStyleSheet('font-size:13px;color:#d5dbe7')
+        self.lbl_st.setVisible(False)
         h.addWidget(self.lbl_itens); h.addSpacing(18); h.addWidget(self.lbl_qtde); h.addStretch()
+        h.addWidget(self.lbl_st); h.addSpacing(18)
         rt = QtWidgets.QLabel('TOTAL'); rt.setStyleSheet('color:#a3abbd;font-weight:700;font-size:11px')
         h.addWidget(rt); h.addSpacing(8); h.addWidget(self.lbl_total)
         return tb
@@ -545,6 +549,24 @@ class Janela(QtWidgets.QMainWindow):
         if not qtde:
             QtWidgets.QMessageBox.warning(self, 'Quantidade', 'Digite a quantidade.')
             self.ed_qtde.setFocus(); return
+        # o mesmo produto só entra UMA vez no pedido; se já tem, pergunta se soma a quantidade
+        ja = next((i for i, x in enumerate(self.itens) if str(x['cod']) == str(cod)), None)
+        if ja is not None:
+            it = self.itens[ja]
+            nova = it['qtde'] + qtde
+            resp = QtWidgets.QMessageBox.question(
+                self, 'Produto já adicionado',
+                f"O produto {cod} — {it['desc']} já foi adicionado neste pedido "
+                f"(linha {ja + 1}, quantidade {fmt_qtde(it['qtde'])}).\n\n"
+                f"Quer somar mais {fmt_qtde(qtde)} na mesma linha?\n"
+                f"A quantidade passa para {fmt_qtde(nova)} (preço continua {real(it['preco'])}).")
+            if resp == QtWidgets.QMessageBox.Yes:
+                it['qtde'] = nova
+                self.ed_prod.clear(); self.ed_qtde.clear(); self.sp_preco.setValue(0)
+                self.previa.setVisible(False); self.ed_prod.setFocus()
+                self._reavaliar()
+                self.tab.selectRow(ja)
+            return
         preco_digitado = self.sp_preco.value()
         # automático: se você digitou vale; senão promoção > lista > preço de venda do sistema
         if preco_digitado:
@@ -772,7 +794,9 @@ class Janela(QtWidgets.QMainWindow):
                 cel.setForeground(QtGui.QColor('#b4235c'))
             self.tab.setItem(i, c, cel)
         bt = QtWidgets.QPushButton('✕'); bt.setObjectName('sec'); bt.setFixedSize(28, 28)
-        bt.setStyleSheet('background:#fff;color:#b91c1c;border:1px solid #e1e7ef;border-radius:8px;font-weight:800')
+        bt.setStyleSheet('background:#fff;color:#b91c1c;border:1px solid #e1e7ef;border-radius:8px;'
+                         'font-weight:800;padding:0;min-width:0;min-height:0;font-size:14px')
+        bt.setToolTip('Remover este item')
         bt.clicked.connect(lambda _, idx=i: self._remover(idx))
         self.tab.setCellWidget(i, 8, bt)
 
@@ -798,10 +822,34 @@ class Janela(QtWidgets.QMainWindow):
         t = bruto * (1 - desc / 100.0)
         self.lbl_itens.setText(f'{n} ' + ('item' if n == 1 else 'itens'))
         self.lbl_qtde.setText(f'Qtde {fmt_qtde(q)}')
+        st, fcp = self._st_estimada()
+        if st or fcp:
+            self.lbl_st.setText(f'Produtos {real(t)}'
+                                + (f'  (−{desc:g}%)' if desc else '')
+                                + f'  ·  ICMS-ST {real(st)}' + (f'  ·  FCP-ST {real(fcp)}' if fcp else ''))
+            self.lbl_st.setVisible(True)
+            self.lbl_total.setText(real(t + st + fcp))
+            self.lbl_total.setToolTip('Total com ICMS-ST e FCP-ST (estimado pelas regras do ERP)')
+            return
+        self.lbl_st.setVisible(False); self.lbl_total.setToolTip('')
         if desc:
             self.lbl_total.setText(f'{real(t)}  (−{desc:g}%)')
         else:
             self.lbl_total.setText(real(t))
+
+    def _st_estimada(self):
+        """ICMS-ST e FCP-ST do pedido da tela, pelo mesmo cálculo da conferência (Montador)."""
+        if not self.itens or not hasattr(self, 'ed_cliente'):
+            return 0.0, 0.0
+        cod = self._codigo(self.ed_cliente.text())
+        if not cod:
+            return 0.0, 0.0
+        try:
+            prontos = self.montador.montar([self._pedido_bruto(cod, 'tela')])
+        except Exception:
+            return 0.0, 0.0
+        return (sum(float(p.get('st') or 0) for p in prontos),
+                sum(float(p.get('fcp') or 0) for p in prontos))
 
 
 class DialogConferencia(QtWidgets.QDialog):
@@ -1559,9 +1607,8 @@ class TelaMenu(QtWidgets.QMainWindow):
             h.addWidget(lg); h.addSpacing(12)
         col = QtWidgets.QVBoxLayout(); col.setSpacing(0)
         t = QtWidgets.QLabel('WMC Vendas'); t.setStyleSheet('font-size:20px;font-weight:800')
-        s = QtWidgets.QLabel(f'Escolha um módulo  ·  {self._data_dados()}'); s.setStyleSheet('color:#7b879e;font-size:12px')
-        if 'desatualizados' in s.text():
-            s.setStyleSheet('color:#b91c1c;font-size:12px;font-weight:700')
+        s = QtWidgets.QLabel(''); self.lbl_dados = s
+        self._mostrar_data_dados()
         col.addWidget(t); col.addWidget(s); h.addLayout(col); h.addStretch()
         if self.perfil:
             quem = QtWidgets.QLabel(f"👤 {self.perfil.nome}"
@@ -1619,6 +1666,13 @@ class TelaMenu(QtWidgets.QMainWindow):
                 self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
         except Exception:
             pass   # sem internet: segue com o que tem
+        self._mostrar_data_dados()   # o aviso de "desatualizados" some assim que chegam dados novos
+
+    def _mostrar_data_dados(self):
+        txt = self._data_dados()
+        self.lbl_dados.setText(f'Escolha um módulo  ·  {txt}')
+        self.lbl_dados.setStyleSheet('color:#b91c1c;font-size:12px;font-weight:700' if 'desatualizados' in txt
+                                     else 'color:#7b879e;font-size:12px')
 
     def _conferir_controle(self):
         controle.conferir()
