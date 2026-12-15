@@ -493,8 +493,10 @@ class Janela(QtWidgets.QMainWindow):
             uf = cli.get('UF') or '?'
             bloq = '  ·  ⛔ financeiro bloqueado' if str(cli.get('STATUS_FINAN') or '').upper() == 'B' else ''
             doc = f"  ·  CNPJ {cnpj_cli(cli)}" if cnpj_cli(cli) else ''
-            self.lbl_cliente.setText(f"✔ {cli.get('NOME')}  ·  {uf}{doc}{bloq}")
-            self.lbl_cliente.setStyleSheet('color:#067a54' if not bloq else '#b91c1c')
+            rede = (cli.get('REDE') or '').strip()
+            rede = '' if rede.upper() in ('', 'SEM REDE') else f"  ·  {rede}"
+            self.lbl_cliente.setText(f"✔ {cli.get('NOME')}  ·  {uf}{doc}{rede}{bloq}")
+            self.lbl_cliente.setStyleSheet('color:#067a54' if not bloq else 'color:#b91c1c')
             self._sugerir_lista(cod)
             self._sugerir_cpagto(cli)
         self._previa_produto()

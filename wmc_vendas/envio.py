@@ -152,6 +152,10 @@ class Enviador:
         pct = float(p.get('desconto') or 0)
         valdesc = round(valprods * pct / 100, 2)
         frete = p.get('frete')
+        # ICMS-ST / FCP-ST igual ao celular (pedido 124145/124415): item leva o seu ST e FCP;
+        # cabeçalho leva a soma do ST, FCP zerado, e o valtotal = produtos - desconto + ST + FCP
+        st_tot = round(sum(float(i.get('st') or 0) for i in itens), 2)
+        fcp_tot = round(sum(float(i.get('fcp') or 0) for i in itens), 2)
         cab = {
             'tabela': 'pedidos', 'id': id_local, 'nropedido': 0,
             'data': hoje, 'idcliente': int(cli.get('ID') or p['cliente']), 'codcliente': int(p['cliente']),
@@ -159,14 +163,14 @@ class Enviador:
             'dataentrega': p.get('entrega') or hoje,
             'codcpagto': int(p['cpagto']) if p.get('cpagto') not in (None, '') else 0,
             'valprods': valprods, 'percdesconto': pct, 'valdesconto': valdesc,
-            'valtotal': round(valprods - valdesc, 2), 'tipo': p.get('tipo') or 'V',
+            'valtotal': round(valprods - valdesc + st_tot + fcp_tot, 2), 'tipo': p.get('tipo') or 'V',
             'obs': p.get('obs') or '', 'valipi': 0, 'status': 'E',
             'datahora': agora.strftime('%Y-%m-%d %H:%M'), 'horaped': agora.strftime('%H:%M'),
             'codvendedor': vend,
             'codportador': int(p['portador']) if p.get('portador') not in (None, '') else 2,  # padrão BOLETO
             'rendimento': 1 if p.get('rendimento', 1) else 0,
             'chavefsda': '', 'freteporconta': 0 if frete in (None, '', -1) else int(frete),  # padrão 0 = Emitente
-            'valflexpedido': 0, 'visitarota': 'F', 'valicmssubst': 0, 'nrodocumento': 0, 'nroserie': 0,
+            'valflexpedido': 0, 'visitarota': 'F', 'valicmssubst': st_tot, 'nrodocumento': 0, 'nroserie': 0,
             'oc': p.get('oc') or '', 'comprador': '', 'requisitante': '',
             'codempresa': int(p['empresa']) if p.get('empresa') else 0,
             'sittroca': 'A', 'percdevol': 0, 'valtroca': 0, 'tipodoc': '', 'dados_nfce': 'T',
@@ -189,14 +193,14 @@ class Enviador:
                 'qtde': float(it['qtde']), 'preco': preco,
                 'precominimo': float(prod.get('PRECOMINIMO') or 0),
                 'valtotal': round(it['qtde'] * preco, 2), 'preco_s_desc': preco, 'valdesconto': 0,
-                'precodigitado': preco, 'percdigitado': 0, 'valflex': 0, 'valicmssubst': 0,
+                'precodigitado': preco, 'percdigitado': 0, 'valflex': 0, 'valicmssubst': round(float(it.get('st') or 0), 2),
                 'nropromocao': 0, 'codlista': int(it.get('codlista') or 0), 'nrodesc_': 0,
                 'valacumulaflexbonif': 0, 'nrocombo': 0, 'obs': '', 'valorfrete': 0,
                 'precomaximo': float(prod.get('PRECOMAXIMO') or 0), 'codbonif': 0, 'codbonif_ind': 0,
                 'un': prod.get('UN') or 'UN', 'qtde_bonif': 0, 'undig': '', 'bonifdescvenda': 'T',
                 'valdescbonif': 0, 'valacumulaflexvenda': 0, 'nroverba': 0, 'qtdecombos': 1,
                 'naogeraverba': 'F', 'rentabilidade': 0, 'preco_baseflex': preco, 'qtdeaux': 0,
-                'valdespoutras': 0, 'consig_cli': int(p['cliente']), 'consig_tipo': 'V', 'valfcpst': 0,
+                'valdespoutras': 0, 'consig_cli': int(p['cliente']), 'consig_tipo': 'V', 'valfcpst': round(float(it.get('fcp') or 0), 2),
                 'nrocomboprod': 0, 'bonific': 'F', 'valipi': 0, 'percipi': 0, 'coddesconto': 0,
                 'descontarflex': 'T', 'aplicarflex': 'T', 'sucata': 0, 'valor_sucata': 0,
                 'descontopermitido': 0, 'descontoaplicado': 0, 'nrofaixa': 0,
