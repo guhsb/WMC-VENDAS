@@ -81,6 +81,7 @@ def gerar_cache():
     os.makedirs(DADOS, exist_ok=True)
     produtos = _consultar("""
         select p.CODPRODUTO, p.PRODUTO, cf.COD_NCM, p.CODCLASSFISCAL, p.CODGRUPO, p.CODFAMILIA, p.UN,
+               p.CODSUBGRUPO, p.CODMARCA,
                p.PRECOVENDA, p.PRECOMINIMO, p.PRECOMAXIMO, p.ESTOQUEATUAL, p.SITUACAO
         from PRODUTOS p left join CLASSFISCAL cf on cf.CODCLASSFISCAL=p.CODCLASSFISCAL
         where p.SITUACAO='A'""")
@@ -91,15 +92,31 @@ def gerar_cache():
     clientes = _consultar("""
         select c.CODCLIENTE, c.NOME, c.SITUACAO, c.STATUS_FINAN, c.CODCPAGTO, c.CODPORTADOR,
                c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO, c.CONTRIBUINTE,
-               ci.UF, c.ID, c.CNPJ, c.FANTASIA, rd.DESCRICAO as REDE
+               ci.UF, c.ID, c.CNPJ, c.FANTASIA, rd.DESCRICAO as REDE, c.CODCIDADE
         from CLIENTES c left join CIDADES ci on ci.CODCIDADE=c.CODCIDADE
         left join REDES rd on rd.CODREDE=c.CODREDE""")
     _salvar('clientes.json', clientes, 'CODCLIENTE')
 
     vendedores = _consultar("""
-        select CODVENDEDOR, NOME, CODEMPRESA, SITUACAO, SERIAL, CODSUPERVISOR
+        select CODVENDEDOR, NOME, CODEMPRESA, SITUACAO, SERIAL, CODSUPERVISOR, CODGRUPOVEND
         from VENDEDORES where SITUACAO='A' order by NOME""")
     _salvar('vendedores.json', vendedores, 'CODVENDEDOR')
+
+    # regras de bloqueio de produtos do ERP (a mesma que o WMC mostra: "bloqueado conforme regra de
+    # bloqueio de código N"). config = QUAIS produtos; para = PARA QUEM (cada linha: todos os campos
+    # preenchidos precisam bater; basta uma linha)
+    def _linhas_bloq(sql):
+        out = []
+        for r in _consultar(sql):
+            out.append({k: (v.strip() if isinstance(v, str) else v) for k, v in r.items()
+                        if v not in (None, '') and k != 'NRO'})
+        return out
+    _dump('bloqueios.json', {
+        'regras': {str(r['CODBLOQUEIO']): (r.get('DESCRICAO') or '').strip()
+                   for r in _consultar('select CODBLOQUEIO, DESCRICAO from BLOQPRODS')},
+        'config': _linhas_bloq('select * from BLOQPRODS_CONFIG'),
+        'para': _linhas_bloq('select * from BLOQPRODS_PARA'),
+    })
 
     # listas de preço: nome de cada lista
     listas = _consultar("select CODLISTA, DESCRICAO from LISTAPRECOS where SITUACAO='A'")
@@ -230,6 +247,49 @@ class Catalogo:
         from .fiscal import Fiscal
         self.fiscal = Fiscal(self._ler('fiscal.json', obrigatorio=False))
         self._indexar_vendedores()
+        self._indexar_bloqueios(self._ler('bloqueios.json', obrigatorio=False) or {})
+
+    # ------------------------------------------------------------ regras de bloqueio (BLOQPRODS)
+    _CAMPO_PROD = {'CODPRODUTO': 'CODPRODUTO', 'CODFAMILIA': 'CODFAMILIA', 'CODGRUPO': 'CODGRUPO',
+                   'CODSUBGRUPO': 'CODSUBGRUPO', 'CODMARCA': 'CODMARCA'}
+
+    def _indexar_bloqueios(self, b):
+        self.bloq_nomes = b.get('regras', {})
+        self.bloq_config, self.bloq_para = {}, {}
+        for r in b.get('config', []):
+            self.bloq_config.setdefault(str(r['CODBLOQUEIO']), []).append(
+                {k: str(v).strip() for k, v in r.items() if k != 'CODBLOQUEIO'})
+        for r in b.get('para', []):
+            self.bloq_para.setdefault(str(r['CODBLOQUEIO']), []).append(
+                {k: str(v).strip() for k, v in r.items() if k != 'CODBLOQUEIO'})
+
+    def bloqueio(self, codproduto, codcliente, codvendedor, tipo='V'):
+        """Regra de bloqueio do ERP que impede este produto neste pedido -> (código, descrição) ou None."""
+        if not self.bloq_config:
+            return None
+        prod = self.produto(codproduto) or {}
+        cli = self.cliente(codcliente) or {} if codcliente not in (None, '') else {}
+        vend = self.vendedor(codvendedor) or {} if codvendedor not in (None, '') else {}
+        valor_prod = {k: str(prod.get(k) if k != 'CODPRODUTO' else codproduto or '').strip()
+                      for k in self._CAMPO_PROD}
+        quem = {'CODVENDEDOR': str(codvendedor or '').strip(),
+                'CODGRUPOVEND': str(vend.get('CODGRUPOVEND') or '').strip(),
+                'TIPOPED': str(tipo or 'V').strip().upper(),
+                'CODCLIENTE': str(codcliente or '').strip(),
+                'CODREDE': str(cli.get('CODREDE') or '').strip(),
+                'CODSEGMENTO': str(cli.get('CODSEGMENTO') or '').strip(),
+                'CODCIDADE': str(cli.get('CODCIDADE') or '').strip(),
+                'UF': str(cli.get('UF') or '').strip().upper()}
+
+        def bate(linha, valores):
+            return all(valores.get(k, '') == v for k, v in linha.items() if k in valores) and \
+                all(k in valores for k in linha)
+        for cod in sorted(self.bloq_config, key=lambda c: int(c)):
+            if not any(bate(l, valor_prod) for l in self.bloq_config[cod]):
+                continue
+            if any(bate(l, quem) for l in self.bloq_para.get(cod, [])):
+                return int(cod), self.bloq_nomes.get(cod, '')
+        return None
 
     @staticmethod
     def _ler(nome, obrigatorio=True):

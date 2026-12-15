@@ -73,6 +73,14 @@ class Montador:
                 else:
                     nome_emp = EMPRESAS.get(emp, f'empresa {emp}')
                     avisos_emp.append(f'Vendedor sem cadastro em {nome_emp} — inclua na tabela "Vendedores por Empresa".')
+            # regras de bloqueio do ERP (BLOQPRODS): com o vendedor FINAL desta empresa -> não envia
+            erros_emp = list(erros)
+            for i in itens:
+                b = self.cat.bloqueio(i['produto_cod'], cod_cli, vend_emp, pb.get('tipo') or 'V')
+                if b:
+                    i['bloqueio'] = b
+                    erros_emp.append(f"Produto {i['produto_cod']} bloqueado pela regra {b[0]} ({b[1]}) "
+                                     f"— o WMC recusa; tire o item do pedido.")
             # ICMS-ST / FCP-ST estimados (mesmas regras do ERP), sobre o valor com o desconto do pedido
             pct = float(pb.get('desconto') or 0)
             contrib = str((cliente or {}).get('CONTRIBUINTE') or 'T').upper() != 'F'
@@ -105,7 +113,7 @@ class Montador:
                 'frete': pb.get('frete'), 'entrega': pb.get('entrega'),
                 'desconto': pb.get('desconto') or 0, 'rendimento': pb.get('rendimento', 1),
                 'itens': itens, 'avisos': avisos_emp,
-                'erros': list(erros),
+                'erros': erros_emp,
                 'dividido': multi,
                 'total': total,
             })

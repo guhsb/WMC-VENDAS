@@ -201,6 +201,18 @@ def versao_dados():
     return f"{a['id']}|{a['updated_at']}" if a else ''
 
 
+def tem_dados_novos():
+    """True se o robô publicou dados mais novos que os que este PC tem (só consulta, não baixa)."""
+    v = versao_dados()
+    if not v:
+        return False
+    marca = os.path.join(locais.APP, 'dados_versao.txt')
+    try:
+        return open(marca).read().strip() != v
+    except OSError:
+        return True
+
+
 def disparar_robo():
     """Pede ao GitHub uma rodada do robô de dados AGORA (o agendado atrasa/pula).
     Precisa do token com 'Actions: Read and write' no repo de dados."""

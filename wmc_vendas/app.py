@@ -577,6 +577,15 @@ class Janela(QtWidgets.QMainWindow):
         if not qtde:
             QtWidgets.QMessageBox.warning(self, 'Quantidade', 'Digite a quantidade.')
             self.ed_qtde.setFocus(); return
+        # regra de bloqueio do ERP (igual ao WMC): não deixa nem entrar no pedido
+        b = self.cat.bloqueio(cod, self._codigo(self.ed_cliente.text()), self.cb_vendedor.currentData(),
+                              self.cb_tipo.currentData() or 'V')
+        if b:
+            QtWidgets.QMessageBox.warning(
+                self, 'Produto bloqueado',
+                f"O produto {cod} está bloqueado conforme regra de bloqueio de código {b[0]}"
+                f"{' — ' + b[1] if b[1] else ''}.\n\nO WMC não aceita este produto para este cliente/vendedor.")
+            self.ed_prod.selectAll(); self.ed_prod.setFocus(); return
         # o mesmo produto só entra UMA vez no pedido; se já tem, pergunta se soma a quantidade
         ja = next((i for i, x in enumerate(self.itens) if str(x['cod']) == str(cod)), None)
         if ja is not None:
@@ -1659,10 +1668,12 @@ class TelaMenu(QtWidgets.QMainWindow):
             quem.setStyleSheet(f'color:{MARINHO};font-weight:700')
             cq = QtWidgets.QVBoxLayout(); cq.setSpacing(4); cq.addWidget(quem, 0, QtCore.Qt.AlignRight)
             lk = QtWidgets.QHBoxLayout(); lk.addStretch()
-            self.b_atualizar = QtWidgets.QPushButton('🔄 Atualizar agora'); self.b_atualizar.setObjectName('sec')
-            self.b_atualizar.setStyleSheet('padding:5px 10px;font-size:12px')
-            self.b_atualizar.setToolTip('Busca agora a versão nova do programa e os dados mais recentes')
+            # só aparece quando há novidade (dados novos ou versão nova já baixada): 1 clique aplica
+            self.b_atualizar = QtWidgets.QPushButton('🔄 Atualizar')
+            self.b_atualizar.setStyleSheet(f'padding:5px 12px;font-size:12px;font-weight:700;color:white;'
+                                           f'background:{ROSA};border:none;border-radius:6px')
             self.b_atualizar.clicked.connect(self._atualizar_agora)
+            self.b_atualizar.hide()
             lk.addWidget(self.b_atualizar)
             if self.acessos and self.acessos.pode_gerenciar(self.perfil):
                 br = QtWidgets.QPushButton('👥 Acessos'); br.setObjectName('sec')
@@ -1701,97 +1712,101 @@ class TelaMenu(QtWidgets.QMainWindow):
         self._t_controle = QtCore.QTimer(self); self._t_controle.setInterval(10 * 60 * 1000)
         self._t_controle.timeout.connect(self._conferir_controle); self._t_controle.start()
 
-        # outros PCs: a cada 30 min busca dados/tabelas novos; a cada 6 h, versão nova do programa
-        if locais.NUVEM:
-            self._t_dados = QtCore.QTimer(self); self._t_dados.setInterval(30 * 60 * 1000)
-            self._t_dados.timeout.connect(self._buscar_dados); self._t_dados.start()
-        self._t_versao = QtCore.QTimer(self); self._t_versao.setInterval(6 * 3600 * 1000)
-        self._t_versao.timeout.connect(_buscar_versao_2o_plano); self._t_versao.start()
+        # a cada 5 min (e logo ao abrir) confere em 2º plano se há dados novos ou versão nova;
+        # se houver, o botão rosa "Atualizar" aparece e 1 clique aplica (sem fechar e abrir)
+        self._novidade = {'dados': False, 'versao': ''}
+        self._t_novidade = QtCore.QTimer(self); self._t_novidade.setInterval(5 * 60 * 1000)
+        self._t_novidade.timeout.connect(self._procurar_novidade); self._t_novidade.start()
+        QtCore.QTimer.singleShot(5000, self._procurar_novidade)
 
-    def _buscar_dados(self):
-        """Recarrega catálogo e tabelas se mudaram (as telas abertas depois já usam os novos)."""
-        try:
-            if nuvem.baixar_dados() == 'novo':
-                self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
-        except Exception:
-            pass   # sem internet: segue com o que tem
-        self._mostrar_data_dados()   # o aviso de "desatualizados" some assim que chegam dados novos
-
-    def _atualizar_agora(self):
-        """Botão: procura versão nova do programa e baixa os dados mais recentes (em 2º plano)."""
+    def _procurar_novidade(self):
+        """2º plano: só consulta (a versão nova do .exe já vem baixada, para a troca ser rápida)."""
         import threading
         from . import atualizador
+        if getattr(self, '_procurando', False) or not hasattr(self, 'b_atualizar'):
+            return
+        self._procurando = True
         res = {}
 
         def rodar():
-            antes = None
-            if locais.NUVEM:                      # 1) pede ao robô dados fresquinhos do banco
-                res['etapa'] = '⏳ Pedindo dados novos…'
-                try:
-                    antes = nuvem.versao_dados()
-                    nuvem.disparar_robo()
-                except Exception as e:
-                    res['erro_robo'] = str(e); antes = None
-            res['etapa'] = '⏳ Procurando versão nova…'
-            try:                                  # 2) enquanto o robô trabalha, confere a versão
+            try:
+                res['dados'] = locais.NUVEM and nuvem.tem_dados_novos()
+            except Exception:
+                res['dados'] = False      # sem internet: segue com o que tem
+            try:
                 res['versao'] = atualizador.verificar_e_baixar()
-            except Exception as e:
-                res['erro_versao'] = str(e)
-            if locais.NUVEM:
-                if antes is not None:             # 3) espera o robô publicar (~1 a 3 min)
-                    res['etapa'] = '⏳ Robô gerando os dados (1 a 3 min)…'
-                    if not nuvem.esperar_dados_novos(antes):
-                        res['robo_demorou'] = True
-                res['etapa'] = '⏳ Baixando os dados…'
-                try:
-                    res['dados'] = nuvem.baixar_dados(forcar=True)
-                except Exception as e:
-                    res['erro_dados'] = str(e)
+            except Exception:
+                res['versao'] = ''
             res['fim'] = True
-
-        self.b_atualizar.setEnabled(False); self.b_atualizar.setText('⏳ Atualizando…')
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
         threading.Thread(target=rodar, daemon=True).start()
-        espera = QtCore.QTimer(self); espera.setInterval(400)
+        espera = QtCore.QTimer(self); espera.setInterval(500)
 
         def conferir():
             if not res.get('fim'):
-                if res.get('etapa'):
-                    self.b_atualizar.setText(res['etapa'])
+                return
+            espera.stop(); self._procurando = False
+            self._novidade = {'dados': bool(res.get('dados')), 'versao': res.get('versao') or ''}
+            self._mostrar_botao_atualizar()
+        espera.timeout.connect(conferir); espera.start()
+
+    def _mostrar_botao_atualizar(self):
+        nv = self._novidade
+        if nv['versao']:
+            self.b_atualizar.setText(f"⬆ Versão {nv['versao'].lstrip('vV')} — atualizar")
+            self.b_atualizar.setToolTip('Versão nova do programa já baixada: 1 clique troca e reabre')
+        elif nv['dados']:
+            self.b_atualizar.setText('🔄 Dados novos — atualizar')
+            self.b_atualizar.setToolTip('Clientes, produtos e preços mais recentes: 1 clique atualiza')
+        self.b_atualizar.setEnabled(True)
+        self.b_atualizar.setVisible(bool(nv['versao'] or nv['dados']))
+
+    def _atualizar_agora(self):
+        """Botão (só aparece com novidade): versão nova = troca e reabre; dados novos = baixa e já usa."""
+        import threading
+        from . import atualizador
+        if self._novidade.get('versao'):
+            r = QtWidgets.QMessageBox.question(
+                self, 'Atualizar', f"Atualizar para a versão {self._novidade['versao'].lstrip('vV')}?\n\n"
+                'O programa fecha e abre de novo sozinho (alguns segundos).\n'
+                'Pedidos abertos e ainda não enviados serão perdidos.')
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+            if atualizador.aplicar_pendente():
+                QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+            else:
+                QtWidgets.QMessageBox.warning(self, 'Atualizar', 'Não consegui trocar agora. Feche e abra o programa.')
+            return
+
+        res = {}
+
+        def rodar():
+            try:
+                res['dados'] = nuvem.baixar_dados()
+            except Exception as e:
+                res['erro'] = str(e)
+            res['fim'] = True
+        self.b_atualizar.setEnabled(False); self.b_atualizar.setText('⏳ Atualizando…')
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.BusyCursor)
+        threading.Thread(target=rodar, daemon=True).start()
+        espera = QtCore.QTimer(self); espera.setInterval(300)
+
+        def conferir():
+            if not res.get('fim'):
                 return
             espera.stop(); QtWidgets.QApplication.restoreOverrideCursor()
-            self.b_atualizar.setEnabled(True); self.b_atualizar.setText('🔄 Atualizar agora')
-            msgs = []
-            if res.get('erro_robo'):
-                msgs.append('⚠ Não consegui pedir dados novos ao robô — baixei os últimos publicados.')
-            elif res.get('robo_demorou'):
-                msgs.append('⚠ O robô está demorando — baixei os últimos publicados; tente de novo em alguns minutos.')
-            if res.get('dados'):
-                try:
-                    self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
-                    msgs.append(f'✔ Dados atualizados ({self._data_dados()}).')
-                except Exception as e:
-                    msgs.append(f'⚠ Dados baixados, mas não consegui abrir: {e}')
-            elif res.get('erro_dados'):
-                msgs.append(f"⚠ Não consegui baixar os dados: {res['erro_dados']}")
-            self._mostrar_data_dados()
-            if res.get('versao'):
-                r = QtWidgets.QMessageBox.question(
-                    self, 'Atualizar agora', '\n'.join(msgs + [
-                        '', f"Versão nova do programa: {res['versao']} (você está na {VERSAO}).",
-                        'Fechar e abrir a versão nova agora?', 'Pedidos que estiverem abertos e não enviados serão perdidos.']))
-                if r == QtWidgets.QMessageBox.Yes:
-                    if atualizador.aplicar_pendente():
-                        QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
-                    else:
-                        QtWidgets.QMessageBox.warning(self, 'Atualizar agora',
-                                                      'Não consegui trocar agora. Feche e abra o programa.')
+            if res.get('erro'):
+                self.b_atualizar.setEnabled(True); self._mostrar_botao_atualizar()
+                QtWidgets.QMessageBox.warning(self, 'Atualizar', f"Não consegui baixar os dados: {res['erro']}")
                 return
-            if res.get('erro_versao'):
-                msgs.append(f"⚠ Não consegui procurar versão nova: {res['erro_versao']}")
-            else:
-                msgs.append(f'✔ O programa já está na versão mais nova ({VERSAO}).')
-            QtWidgets.QMessageBox.information(self, 'Atualizar agora', '\n'.join(msgs))
+            try:
+                self.cat = Catalogo(); self.regras = Regras(); self.regras.fiscal = self.cat.fiscal
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, 'Atualizar', f'Dados baixados, mas não consegui abrir: {e}')
+            self._novidade['dados'] = False
+            self._mostrar_botao_atualizar()
+            self._mostrar_data_dados()
+            QtWidgets.QToolTip.showText(self.lbl_dados.mapToGlobal(QtCore.QPoint(0, 20)),
+                                        f'✔ Dados atualizados ({self._data_dados()})', self.lbl_dados, QtCore.QRect(), 4000)
         espera.timeout.connect(conferir); espera.start()
 
     def _mostrar_data_dados(self):
