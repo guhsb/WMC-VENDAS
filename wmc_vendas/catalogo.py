@@ -226,6 +226,17 @@ def gerar_cache():
     except Exception as e:
         print('vendedores por empresa (automático) falhou:', e)
 
+    # vendedores de cada cliente (CLI_VENDEDORES — é aqui que o ERP/WMC guarda o vendedor do cliente;
+    # CLIENTES.CODVENDEDOR quase sempre é vendedor antigo/inativo). Só vendedores ativos.
+    try:
+        cli_vend = {}
+        for r in _consultar("""select cv.CODCLIENTE, cv.CODVENDEDOR from CLI_VENDEDORES cv
+                join VENDEDORES v on v.CODVENDEDOR=cv.CODVENDEDOR and v.SITUACAO='A'"""):
+            cli_vend.setdefault(str(r['CODCLIENTE']), []).append(int(r['CODVENDEDOR']))
+        _dump('cli_vendedores.json', cli_vend)
+    except Exception as e:
+        print('vendedores por cliente falhou:', e)
+
     # regras fiscais do ERP (ICMS-ST / FCP-ST estimado no pedido)
     from .fiscal import gerar as gerar_fiscal
     _dump('fiscal.json', gerar_fiscal(_consultar))
@@ -260,6 +271,7 @@ class Catalogo:
         self.precos_lista = self._ler('precos_lista.json', obrigatorio=False)  # {codlista: {prod: preco}}
         self.cliente_lista = self._ler('cliente_lista.json', obrigatorio=False)  # {cliente: codlista}
         self.promocoes = self._ler('promocoes.json', obrigatorio=False) or {'nomes': {}, 'prods': {}, 'eleg': {}}
+        self.cli_vendedores = self._ler('cli_vendedores.json', obrigatorio=False) or {}   # {cliente: [vends]}
         from .fiscal import Fiscal
         self.fiscal = Fiscal(self._ler('fiscal.json', obrigatorio=False))
         self._indexar_vendedores()
@@ -353,10 +365,24 @@ class Catalogo:
     def vendedor(self, cod):
         return self.vendedores.get(str(cod).strip())
 
+    # códigos "coringa" que aparecem junto do vendedor de verdade em muitos clientes
+    VEND_CORINGA = {284, 217}   # VENDEDOR RESGATE, TRANSFERÊNCIA
+
     def vendedor_do_cliente(self, cod):
-        """Vendedor do cadastro do cliente, se estiver ativo; None se não tiver (o lançador escolhe)."""
-        v = (self.cliente(cod) or {}).get('CODVENDEDOR')
-        return int(v) if v not in (None, '') and self.vendedor(v) else None
+        """Vendedor do cliente pela CLI_VENDEDORES (igual ao WMC). Se for uma pessoa só (mesmo que
+        com código em várias empresas, ex. EDUARDO e EDUARDO FILIAL SC) devolve o código dela na
+        Freedom (empresa 2) — a filial é trocada sozinha na montagem. Pessoas diferentes = None
+        (o lançador escolhe). Sem CLI_VENDEDORES: CLIENTES.CODVENDEDOR se ativo."""
+        cods = [int(v) for v in self.cli_vendedores.get(str(cod).strip(), []) if self.vendedor(v)]
+        if not cods:
+            v = (self.cliente(cod) or {}).get('CODVENDEDOR')
+            return int(v) if v not in (None, '') and self.vendedor(v) else None
+        reais = [v for v in cods if v not in self.VEND_CORINGA] or cods
+        pessoas = {self.pessoa_de.get(str(v)) for v in reais}
+        if len(pessoas) != 1:
+            return None
+        matriz = [v for v in reais if (self.vendedor(v) or {}).get('CODEMPRESA') == 2]
+        return min(matriz or reais)
 
     def lista_do_cliente(self, cod):
         """Código da lista de preço que o cliente costuma usar (do histórico), ou None."""
