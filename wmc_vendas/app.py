@@ -133,6 +133,16 @@ def chip(texto, cor_fundo, cor_texto):
     return l
 
 
+def botao_lixo(dica='Remover'):
+    """Botão de lixeira (mesmo visual em todas as tabelas)."""
+    bt = QtWidgets.QPushButton('🗑'); bt.setFixedSize(30, 28); bt.setToolTip(dica)
+    bt.setCursor(QtCore.Qt.PointingHandCursor)
+    bt.setStyleSheet('QPushButton{background:#fff;color:#b91c1c;border:1px solid #e1e7ef;border-radius:8px;'
+                     'padding:0;min-width:0;min-height:0;font-size:15px}'
+                     'QPushButton:hover{background:#fdecec;border-color:#b91c1c}')
+    return bt
+
+
 def popular_vendedores(combo, cat, perfil, texto_vazio='— escolher vendedor —'):
     """Enche o combo de vendedores respeitando o perfil (todos ou só os permitidos)."""
     combo.clear()
@@ -881,10 +891,7 @@ class Janela(QtWidgets.QMainWindow):
             if c == 4 and not it['preco']:
                 cel.setForeground(QtGui.QColor('#b4235c'))
             self.tab.setItem(i, c, cel)
-        bt = QtWidgets.QPushButton('✕'); bt.setObjectName('sec'); bt.setFixedSize(28, 28)
-        bt.setStyleSheet('background:#fff;color:#b91c1c;border:1px solid #e1e7ef;border-radius:8px;'
-                         'font-weight:800;padding:0;min-width:0;min-height:0;font-size:14px')
-        bt.setToolTip('Remover este item')
+        bt = botao_lixo('Remover este item')
         bt.clicked.connect(lambda _, idx=i: self._remover(idx))
         self.tab.setCellWidget(i, 8, bt)
 
@@ -1184,8 +1191,13 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         self.tab.setHorizontalHeaderLabels(['Cliente', 'Vendedor', 'Nº OC', ''])
         hh = self.tab.horizontalHeader()
         hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.tab.setColumnWidth(1, 250); self.tab.setColumnWidth(2, 140); self.tab.setColumnWidth(3, 34)
+        self.tab.setColumnWidth(1, 260); self.tab.setColumnWidth(2, 150); self.tab.setColumnWidth(3, 44)
         self.tab.verticalHeader().setVisible(False)
+        self.tab.verticalHeader().setDefaultSectionSize(40)
+        # campos dentro da tabela: mais baixos que os do resto da tela (senão ficam cortados)
+        self.tab.setStyleSheet('QTableWidget QComboBox, QTableWidget QLineEdit{padding:3px 8px;'
+                               'border-radius:6px;font-size:13px;margin:3px}'
+                               'QTableWidget QLineEdit:focus, QTableWidget QComboBox:focus{padding:2px 7px}')
         dir_.addWidget(self.tab, 1)
         wd = QtWidgets.QWidget(); wd.setLayout(dir_); corpo.addWidget(wd, 6)
         v.addLayout(corpo, 1)
@@ -1255,8 +1267,9 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         ed = QtWidgets.QLineEdit(); ed.setPlaceholderText('OBRIGATÓRIA' if exige else 'opcional')
         if exige:
             ed.setStyleSheet('QLineEdit{border:1px solid #b91c1c}')
+            pal = ed.palette(); pal.setColor(QtGui.QPalette.PlaceholderText, QtGui.QColor('#d46a6a')); ed.setPalette(pal)
         self.tab.setCellWidget(r, 2, ed)
-        bx = QtWidgets.QPushButton('✕'); bx.setObjectName('sec'); bx.setToolTip('Tirar este cliente')
+        bx = botao_lixo('Tirar este cliente')
         bx.clicked.connect(lambda _=False, cc=c: self._todos[cc].setCheckState(QtCore.Qt.Unchecked))
         self.tab.setCellWidget(r, 3, bx)
         self._linhas[c] = (cb, ed, exige)
