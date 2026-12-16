@@ -16,7 +16,7 @@ import webbrowser
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .acessos import Acessos
-from .catalogo import Catalogo
+from .catalogo import Catalogo, exige_oc
 from .colunas import EMPRESAS, EMPRESAS_AUTO, FRETE, MATRIZ, TIPOS
 from .montar import Montador
 from . import controle
@@ -143,7 +143,8 @@ def popular_vendedores(combo, cat, perfil, texto_vazio='— escolher vendedor �
 
 
 class Janela(QtWidgets.QMainWindow):
-    def __init__(self, catalogo=None, regras=None, vendedor_padrao=None, modo='pedido', perfil=None, pai=None):
+    def __init__(self, catalogo=None, regras=None, vendedor_padrao=None, modo='pedido', perfil=None, pai=None,
+                 varios=False):
         super().__init__(pai)
         self.cat = catalogo or Catalogo()
         self.regras = regras or Regras()
@@ -151,7 +152,9 @@ class Janela(QtWidgets.QMainWindow):
         self.montador = Montador(self.cat, self.regras)   # liga o fiscal nas regras
         self.modo = modo  # 'pedido' ou 'orcamento'
         self.itens = []
-        titulo = 'Orçamento' if modo == 'orcamento' else 'Pedidos'
+        self.modo_varios = bool(varios) and modo == 'pedido'
+        self.varios = {}   # vários pedidos: {cliente: (vendedor, oc)}
+        titulo = 'Orçamento' if modo == 'orcamento' else ('Vários pedidos' if self.modo_varios else 'Pedidos')
         self.setWindowTitle(f'WMC Vendas — {titulo} (Freedom)')
         tela = QtGui.QGuiApplication.primaryScreen().availableGeometry()
         self.resize(min(1040, tela.width() - 40), min(760, tela.height() - 60))
@@ -177,6 +180,7 @@ class Janela(QtWidgets.QMainWindow):
         miolo = QtWidgets.QWidget(); miolo.setObjectName('fundo')
         raiz = QtWidgets.QVBoxLayout(miolo); raiz.setContentsMargins(16, 16, 16, 8); raiz.setSpacing(12)
         raiz.addWidget(self._faixa())
+        raiz.addWidget(self._faixa_varios())
         raiz.addWidget(self._cabecalho())
         raiz.addWidget(self._mais_opcoes())
         raiz.addWidget(self._bloco_itens(), 1)
@@ -189,13 +193,57 @@ class Janela(QtWidgets.QMainWindow):
         lb.addWidget(self._totais())
         externo.addWidget(baixo)
 
+    def _faixa_varios(self):
+        """Faixa do modo 'vários pedidos': quantos clientes e botão para trocar."""
+        w = QtWidgets.QFrame(); w.setStyleSheet('QFrame{background:#fff7e6;border:1px solid #f5c26b;border-radius:8px}')
+        h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(12, 8, 12, 8)
+        self.lbl_varios = QtWidgets.QLabel(''); self.lbl_varios.setWordWrap(True)
+        self.lbl_varios.setStyleSheet('border:0;font-weight:600')
+        b = QtWidgets.QPushButton('👥 Clientes, vendedor e OC'); b.setObjectName('sec'); b.clicked.connect(self._escolher_varios)
+        h.addWidget(self.lbl_varios, 1); h.addWidget(b)
+        w.setVisible(self.modo_varios); self.box_varios = w
+        return w
+
+    def _escolher_varios(self):
+        """Abre a janela de clientes (vendedor + OC de cada). True se confirmou."""
+        dlg = DialogVariosPedidos(self.cat, self.perfil, self.varios, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return False
+        self.varios = dlg.dados()
+        self.modo_varios = True; self.box_varios.setVisible(True)
+        n = len(self.varios)
+        com_oc = sum(1 for _v, oc in self.varios.values() if oc)
+        self.lbl_varios.setText(
+            f'👥 Vários pedidos: {n} cliente(s) · {com_oc} com OC. Os itens abaixo vão para todos; '
+            f'o cliente do campo "Cliente" é só a referência de preço/imposto na tela.')
+        if hasattr(self, 'b_conf'):
+            self.b_conf.setText(f'✓ Conferir {n} pedidos')
+        ref = self._codigo(self.ed_cliente.text())
+        if not ref or ref not in self.varios:
+            c = next(iter(self.varios)); cli = self.cat.cliente(c) or {}
+            self.ed_cliente.setText(f"{c} — {cli.get('NOME')}")
+        return True
+
+    def _conferir_varios(self):
+        if not self.itens:
+            QtWidgets.QMessageBox.warning(self, 'Vários pedidos', 'Adicione pelo menos um item.'); return
+        if not self.varios and not self._escolher_varios():
+            return
+        brutos = []
+        for c, (vend, oc) in self.varios.items():
+            b = self._pedido_bruto(c, f'Vários pedidos · {c}')
+            b['vendedor'], b['oc'] = vend, oc
+            brutos.append(b)
+        self._conferir(self.montador.montar(brutos))
+
     def _acoes(self):
         w = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(10)
         b_modelo = QtWidgets.QPushButton('📄 Modelo de Excel'); b_modelo.setObjectName('sec')
         b_modelo.clicked.connect(self._abrir_modelo)
         b_excel = QtWidgets.QPushButton('📂 Importar de Excel'); b_excel.setObjectName('sec')
         b_excel.clicked.connect(self._importar_excel)
-        b_varios = QtWidgets.QPushButton('👥 Repetir p/ vários clientes'); b_varios.setObjectName('sec')
+        b_varios = QtWidgets.QPushButton('👥 Vários clientes'); b_varios.setObjectName('sec')
+        b_varios.setToolTip('Mandar estes mesmos itens para vários clientes (vendedor e OC de cada um)')
         b_varios.clicked.connect(self._varios_clientes)
         h.addWidget(b_modelo); h.addWidget(b_excel); h.addWidget(b_varios); h.addStretch()
         if self.modo == 'orcamento':
@@ -205,9 +253,9 @@ class Janela(QtWidgets.QMainWindow):
             b_esp.clicked.connect(self._espelho_cliente)
             h.addWidget(b_salvar); h.addWidget(b_esp)
         else:
-            b_conf = QtWidgets.QPushButton('✓ Conferir pedido')
-            b_conf.clicked.connect(self._conferir_atual)
-            h.addWidget(b_conf)
+            self.b_conf = QtWidgets.QPushButton('✓ Conferir pedido')
+            self.b_conf.clicked.connect(self._conferir_atual)
+            h.addWidget(self.b_conf)
         return w
 
     def _atalhos(self):
@@ -307,7 +355,7 @@ class Janela(QtWidgets.QMainWindow):
         self.sp_desc.valueChanged.connect(self._reavaliar)
 
         self.ed_oc = QtWidgets.QLineEdit(); self.ed_oc.setPlaceholderText('Nº da ordem de compra do cliente')
-        self.ed_oc.setToolTip('Obrigatório para clientes marcados "exige OC" no cadastro.')
+        self.ed_oc.setToolTip('Obrigatório para clientes marcados "exige OC" no cadastro e para toda a REDE TRAPEZIO.')
         self.ed_obs = QtWidgets.QLineEdit(); self.ed_obs.setPlaceholderText('Observação (sai no espelho do orçamento)')
 
         g.addWidget(self._campo('Condição de pagamento', self.cb_cpagto), 0, 0, 1, 2)
@@ -499,8 +547,16 @@ class Janela(QtWidgets.QMainWindow):
             self.lbl_cliente.setStyleSheet('color:#067a54' if not bloq else 'color:#b91c1c')
             self._sugerir_lista(cod)
             self._sugerir_cpagto(cli)
+            self._sugerir_vendedor(cod)
         self._previa_produto()
         self._reavaliar()
+
+    def _sugerir_vendedor(self, cod_cliente):
+        """Puxa o vendedor do cadastro do cliente (se ativo e liberado no perfil); senão deixa o atual."""
+        v = self.cat.vendedor_do_cliente(cod_cliente)
+        i = self.cb_vendedor.findData(v) if v is not None else -1
+        if i >= 0:
+            self.cb_vendedor.setCurrentIndex(i)
 
     def _sugerir_cpagto(self, cli):
         """Pré-seleciona condição de pagamento e portador do cadastro do cliente (pode trocar)."""
@@ -672,6 +728,8 @@ class Janela(QtWidgets.QMainWindow):
         # depois do cliente (que sugere cpagto/portador), aplica o que estava salvo
         if bruto.get('cpagto') not in (None, ''):
             self._por_dado(self.cb_cpagto, bruto.get('cpagto'))
+        if bruto.get('vendedor') not in (None, ''):   # o cliente sugere vendedor; vale o salvo
+            self._por_dado(self.cb_vendedor, bruto.get('vendedor'))
         self._por_dado(self.cb_portador, bruto.get('portador') if bruto.get('portador') not in (None, '') else PADRAO_PORTADOR)
         self._por_dado(self.cb_frete, bruto.get('frete') if bruto.get('frete') not in (None, '', -1) else PADRAO_FRETE)
         self._por_dado(self.cb_pontuacao, bruto.get('rendimento', 1))
@@ -714,6 +772,8 @@ class Janela(QtWidgets.QMainWindow):
             self.close()
 
     def _conferir_atual(self):
+        if self.modo_varios:
+            return self._conferir_varios()
         cod = self._codigo(self.ed_cliente.text())
         if not cod:
             QtWidgets.QMessageBox.warning(self, 'Conferir', 'Escolha o cliente primeiro.')
@@ -747,21 +807,12 @@ class Janela(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, 'Modelo', 'Modelo não encontrado em modelo\\Modelo de Pedidos.xlsx')
 
     def _varios_clientes(self):
-        if self.cb_vendedor.currentData() is None:
-            QtWidgets.QMessageBox.warning(self, 'Vários clientes', 'Escolha o vendedor primeiro.')
-            return
         if not self.itens:
             QtWidgets.QMessageBox.warning(self, 'Vários clientes',
                                           'Monte o pedido com os itens primeiro; depois escolha os clientes.')
             return
-        dlg = DialogClientes(self.cat, self)
-        if dlg.exec() != QtWidgets.QDialog.Accepted:
-            return
-        escolhidos = dlg.escolhidos()
-        if not escolhidos:
-            return
-        brutos = [self._pedido_bruto(c, f'Vários clientes · {c}') for c in escolhidos]
-        self._conferir(self.montador.montar(brutos))
+        if self._escolher_varios():
+            self._conferir_varios()
 
     # --------------------------------------------------------------- render
     def _reavaliar(self):
@@ -1073,72 +1124,179 @@ class DialogConferencia(QtWidgets.QDialog):
         webbrowser.open('file:///' + saida.replace('\\', '/'))
 
 
-class DialogClientes(QtWidgets.QDialog):
-    """Escolher vários clientes para repetir o mesmo pedido."""
-    def __init__(self, catalogo, pai=None):
+class DialogVariosPedidos(QtWidgets.QDialog):
+    """Vários pedidos: marca os clientes (esquerda) e define vendedor e OC de cada um (direita).
+    Vendedor vem do cadastro do cliente (se ativo); sem cadastro fica em branco p/ escolher.
+    OC aparece "obrigatória" p/ quem exige (marca no cadastro ou REDE TRAPEZIO)."""
+    LIMITE = 300
+
+    def __init__(self, catalogo, perfil, inicial=None, pai=None):
         super().__init__(pai)
-        self.cat = catalogo
-        self.setWindowTitle('Repetir pedido para vários clientes')
-        self.resize(560, 620)
+        self.cat = catalogo; self.perfil = perfil
+        self.setWindowTitle('Vários pedidos — clientes, vendedor e OC')
+        tela = QtGui.QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1180, tela.width() - 40), min(680, tela.height() - 60))
         self.setStyleSheet(QSS)
         v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
-        v.addWidget(QtWidgets.QLabel('Marque os clientes que vão receber este mesmo pedido.'))
-        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por nome, código, UF ou CNPJ')
-        self.busca.textChanged.connect(self._filtrar); v.addWidget(self.busca)
+        v.addWidget(QtWidgets.QLabel(
+            'Marque os clientes à esquerda. À direita confira o <b>vendedor</b> (vem do cadastro do cliente; '
+            'em branco = escolha) e a <b>OC</b> — <b style="color:#b91c1c">vermelho</b> = OC obrigatória. '
+            'Itens para filial vão automático para o mesmo vendedor na filial (ex. LUCAS → LUCAS SC).'))
+        corpo = QtWidgets.QHBoxLayout(); corpo.setSpacing(12)
 
-        self.lista = QtWidgets.QListWidget()
-        self.lista.setAlternatingRowColors(True)
-        self.lista.itemClicked.connect(self._alternar)  # clicar na linha marca/desmarca
-        self._todos = []
+        # ---- esquerda: buscar e marcar
+        esq = QtWidgets.QVBoxLayout()
+        self.busca = QtWidgets.QLineEdit(); self.busca.setPlaceholderText('Buscar por nome, código, UF, rede ou CNPJ')
+        self.busca.textChanged.connect(self._filtrar); esq.addWidget(self.busca)
+        self.lista = QtWidgets.QListWidget(); self.lista.setAlternatingRowColors(True)
+        self.lista.itemClicked.connect(self._alternar)
+        self._todos = {}
         for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (kv[1].get('NOME') or '')):
             if str(cli.get('SITUACAO') or 'A') == 'I':
                 continue
-            txt = f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}{extra_cli(cli)}"
-            it = QtWidgets.QListWidgetItem(txt)
+            rede = (cli.get('REDE') or '').strip()
+            rede = '' if rede.upper() in ('', 'SEM REDE') else f'  ·  {rede}'
+            it = QtWidgets.QListWidgetItem(f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}{rede}{extra_cli(cli)}")
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
             it.setCheckState(QtCore.Qt.Unchecked)
             it.setData(QtCore.Qt.UserRole, c)
-            self.lista.addItem(it); self._todos.append(it)
-        v.addWidget(self.lista, 1)
-
-        baixo = QtWidgets.QHBoxLayout()
+            self.lista.addItem(it); self._todos[c] = it
+        esq.addWidget(self.lista, 1)
+        be = QtWidgets.QHBoxLayout()
         b_todos = QtWidgets.QPushButton('Marcar os filtrados'); b_todos.setObjectName('sec')
-        b_todos.clicked.connect(lambda: self._marcar_visiveis(True))
+        b_todos.clicked.connect(self._marcar_filtrados)
         b_limpar = QtWidgets.QPushButton('Limpar'); b_limpar.setObjectName('sec')
-        b_limpar.clicked.connect(lambda: self._marcar_visiveis(False, todos=True))
-        self.lbl_sel = QtWidgets.QLabel('0 selecionados'); self.lbl_sel.setStyleSheet('font-weight:700')
-        baixo.addWidget(b_todos); baixo.addWidget(b_limpar); baixo.addStretch(); baixo.addWidget(self.lbl_sel)
-        v.addLayout(baixo)
-        self.lista.itemChanged.connect(self._contar)
+        b_limpar.clicked.connect(self._limpar)
+        be.addWidget(b_todos); be.addWidget(b_limpar); be.addStretch(); esq.addLayout(be)
+        we = QtWidgets.QWidget(); we.setLayout(esq); corpo.addWidget(we, 4)
+
+        # ---- direita: escolhidos com vendedor e OC
+        dir_ = QtWidgets.QVBoxLayout()
+        topo = QtWidgets.QHBoxLayout()
+        self.lbl_sel = QtWidgets.QLabel('0 clientes'); self.lbl_sel.setStyleSheet('font-weight:700')
+        topo.addWidget(self.lbl_sel); topo.addStretch()
+        topo.addWidget(QtWidgets.QLabel('Vendedor p/ os em branco:'))
+        self.cb_vazios = QtWidgets.QComboBox(); popular_vendedores(self.cb_vazios, self.cat, perfil)
+        topo.addWidget(self.cb_vazios)
+        b_ap = QtWidgets.QPushButton('Aplicar'); b_ap.setObjectName('sec'); b_ap.clicked.connect(self._aplicar_vazios)
+        topo.addWidget(b_ap); dir_.addLayout(topo)
+        self.tab = QtWidgets.QTableWidget(0, 4)
+        self.tab.setHorizontalHeaderLabels(['Cliente', 'Vendedor', 'Nº OC', ''])
+        hh = self.tab.horizontalHeader()
+        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        self.tab.setColumnWidth(1, 250); self.tab.setColumnWidth(2, 140); self.tab.setColumnWidth(3, 34)
+        self.tab.verticalHeader().setVisible(False)
+        dir_.addWidget(self.tab, 1)
+        wd = QtWidgets.QWidget(); wd.setLayout(dir_); corpo.addWidget(wd, 6)
+        v.addLayout(corpo, 1)
 
         bb = QtWidgets.QHBoxLayout()
         cancel = QtWidgets.QPushButton('Cancelar'); cancel.setObjectName('sec'); cancel.clicked.connect(self.reject)
-        ok = QtWidgets.QPushButton('Conferir pedidos'); ok.clicked.connect(self.accept)
+        ok = QtWidgets.QPushButton('Confirmar clientes'); ok.clicked.connect(self._ok)
         bb.addStretch(); bb.addWidget(cancel); bb.addWidget(ok); v.addLayout(bb)
 
+        self._linhas = {}   # cliente -> (combo vendedor, campo OC, exige)
+        self.lista.itemChanged.connect(self._mudou_marca)
+        for c, (vend, oc) in (inicial or {}).items():
+            if c in self._todos:
+                self._todos[c].setCheckState(QtCore.Qt.Checked)   # cria a linha
+                cb, ed, _ = self._linhas[c]
+                i = cb.findData(vend) if vend is not None else -1
+                if i >= 0:
+                    cb.setCurrentIndex(i)
+                ed.setText(oc or '')
+
+    # ---- esquerda
     def _filtrar(self, texto):
         t = (texto or '').lower()
-        for it in self._todos:
+        for it in self._todos.values():
             it.setHidden(t not in it.text().lower())
 
     def _alternar(self, it):
         it.setCheckState(QtCore.Qt.Unchecked if it.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
 
-    def _marcar_visiveis(self, marcar, todos=False):
-        estado = QtCore.Qt.Checked if marcar else QtCore.Qt.Unchecked
-        self.lista.blockSignals(True)  # evita recalcular a cada item (lento com milhares)
-        for it in self._todos:
-            if todos or not it.isHidden():
-                it.setCheckState(estado)
-        self.lista.blockSignals(False)
-        self._contar()
+    def _marcar_filtrados(self):
+        vis = [it for it in self._todos.values() if not it.isHidden() and it.checkState() != QtCore.Qt.Checked]
+        if len(vis) + len(self._linhas) > self.LIMITE:
+            QtWidgets.QMessageBox.warning(self, 'Muitos clientes',
+                                          f'São {len(vis)} clientes no filtro. Filtre mais (máximo {self.LIMITE} por vez).')
+            return
+        for it in vis:
+            it.setCheckState(QtCore.Qt.Checked)
 
-    def _contar(self):
-        self.lbl_sel.setText(f'{len(self.escolhidos())} selecionados')
+    def _limpar(self):
+        for c in list(self._linhas):
+            self._todos[c].setCheckState(QtCore.Qt.Unchecked)
 
-    def escolhidos(self):
-        return [it.data(QtCore.Qt.UserRole) for it in self._todos
-                if it.checkState() == QtCore.Qt.Checked]
+    def _mudou_marca(self, it):
+        c = it.data(QtCore.Qt.UserRole)
+        if it.checkState() == QtCore.Qt.Checked and c not in self._linhas:
+            self._add_linha(c)
+        elif it.checkState() != QtCore.Qt.Checked and c in self._linhas:
+            self._tirar_linha(c)
+        self.lbl_sel.setText(f'{len(self._linhas)} clientes')
+
+    # ---- direita
+    def _add_linha(self, c):
+        cli = self.cat.cliente(c) or {}
+        exige = exige_oc(cli)
+        r = self.tab.rowCount(); self.tab.insertRow(r)
+        it = QtWidgets.QTableWidgetItem(f"{c} — {cli.get('NOME') or ''}  ·  {cli.get('UF') or '?'}")
+        it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+        it.setData(QtCore.Qt.UserRole, c)
+        if exige:
+            it.setForeground(QtGui.QColor('#b91c1c')); it.setToolTip('Este cliente exige OC')
+        self.tab.setItem(r, 0, it)
+        cb = QtWidgets.QComboBox(); popular_vendedores(cb, self.cat, self.perfil)
+        vend = self.cat.vendedor_do_cliente(c)
+        i = cb.findData(vend) if vend is not None else -1
+        cb.setCurrentIndex(max(i, 0))
+        self.tab.setCellWidget(r, 1, cb)
+        ed = QtWidgets.QLineEdit(); ed.setPlaceholderText('OBRIGATÓRIA' if exige else 'opcional')
+        if exige:
+            ed.setStyleSheet('QLineEdit{border:1px solid #b91c1c}')
+        self.tab.setCellWidget(r, 2, ed)
+        bx = QtWidgets.QPushButton('✕'); bx.setObjectName('sec'); bx.setToolTip('Tirar este cliente')
+        bx.clicked.connect(lambda _=False, cc=c: self._todos[cc].setCheckState(QtCore.Qt.Unchecked))
+        self.tab.setCellWidget(r, 3, bx)
+        self._linhas[c] = (cb, ed, exige)
+
+    def _tirar_linha(self, c):
+        for r in range(self.tab.rowCount()):
+            if self.tab.item(r, 0).data(QtCore.Qt.UserRole) == c:
+                self.tab.removeRow(r); break
+        self._linhas.pop(c, None)
+
+    def _aplicar_vazios(self):
+        cod = self.cb_vazios.currentData()
+        if cod is None:
+            return
+        for cb, _ed, _e in self._linhas.values():
+            if cb.currentData() is None:
+                cb.setCurrentIndex(cb.findData(cod))
+
+    def _ok(self):
+        if not self._linhas:
+            QtWidgets.QMessageBox.warning(self, 'Vários pedidos', 'Marque pelo menos um cliente.'); return
+        sem_vend = [c for c, (cb, _ed, _e) in self._linhas.items() if cb.currentData() is None]
+        sem_oc = [c for c, (_cb, ed, e) in self._linhas.items() if e and not ed.text().strip()]
+        msg = []
+        if sem_vend:
+            msg.append('Escolha o vendedor de: ' + ', '.join(sem_vend))
+        if sem_oc:
+            msg.append('Estes clientes exigem OC — preencha: ' + ', '.join(sem_oc))
+        if msg:
+            QtWidgets.QMessageBox.warning(self, 'Falta preencher', '\n\n'.join(msg)); return
+        self.accept()
+
+    def dados(self):
+        """{cliente: (vendedor, oc)} na ordem da tabela."""
+        out = {}
+        for r in range(self.tab.rowCount()):
+            c = self.tab.item(r, 0).data(QtCore.Qt.UserRole)
+            cb, ed, _e = self._linhas[c]
+            out[c] = (cb.currentData(), ed.text().strip())
+        return out
 
 
 class TelaOrcamentos(QtWidgets.QMainWindow):
@@ -1704,6 +1862,8 @@ class TelaMenu(QtWidgets.QMainWindow):
         grade.addWidget(self._modulo('👤', 'Clientes', 'Consultar clientes', self._abrir_clientes), 0, 1)
         grade.addWidget(self._modulo('📦', 'Produtos', 'Consultar produtos', self._abrir_produtos), 1, 0)
         grade.addWidget(self._modulo('📝', 'Orçamentos', 'Meus orçamentos · novo · virar pedido', self._abrir_orcamento), 1, 1)
+        grade.addWidget(self._modulo('👥', 'Vários pedidos', 'Mesmos itens p/ vários clientes · vendedor e OC de cada um',
+                                     self._abrir_varios), 2, 0)
         v.addLayout(grade); v.addStretch()
         rodape = QtWidgets.QLabel(f'versão {VERSAO}'); rodape.setStyleSheet('color:#a3adbf;font-size:11px')
         rodape.setAlignment(QtCore.Qt.AlignRight); v.addWidget(rodape)
@@ -1860,9 +2020,9 @@ class TelaMenu(QtWidgets.QMainWindow):
     def _vend(self):
         return self.cb_vendedor.currentData()
 
-    def _abrir_janela(self, modo, bruto=None, orc_numero=None, cliente=None, produto=None):
+    def _abrir_janela(self, modo, bruto=None, orc_numero=None, cliente=None, produto=None, varios=False):
         """Abre a tela de pedido/orçamento; opcionalmente já carregada (orçamento, cliente ou produto)."""
-        j = Janela(self.cat, self.regras, vendedor_padrao=self._vend(), modo=modo, perfil=self.perfil)
+        j = Janela(self.cat, self.regras, vendedor_padrao=self._vend(), modo=modo, perfil=self.perfil, varios=varios)
         if bruto:
             j.carregar(bruto, orc_numero)
         if cliente:
@@ -1875,6 +2035,12 @@ class TelaMenu(QtWidgets.QMainWindow):
 
     def _abrir_pedidos(self):
         self._abrir_janela('pedido')
+
+    def _abrir_varios(self):
+        """Vários pedidos: primeiro os clientes (vendedor e OC de cada), depois os itens."""
+        j = self._abrir_janela('pedido', varios=True)
+        if not j._escolher_varios():
+            j.close()
 
     def _abrir_orcamento(self):
         if not getattr(self, '_tela_orc', None):
@@ -1900,7 +2066,7 @@ class TelaMenu(QtWidgets.QMainWindow):
                   ('Lista de preço', self.cat.nome_lista(lst) if lst else '— (usa preço de venda do sistema)'),
                   ('Condição de pagamento', cp), ('Portador', po),
                   ('Vendedor do cadastro', vend.get('NOME') or cli.get('CODVENDEDOR') or '—'),
-                  ('Exige OC', 'sim' if cli.get('EXIGIR_OC') == 'T' else 'não'),
+                  ('Exige OC', 'sim' if exige_oc(cli) else 'não'),
                   ('Orçamentos em aberto', ', '.join(o['numero'] for o in orcs) or 'nenhum')]
         DialogDetalhe(f"👤 {cli.get('NOME')}", linhas,
                       [('📝 Novo orçamento', lambda: self._abrir_janela('orcamento', cliente=cod)),

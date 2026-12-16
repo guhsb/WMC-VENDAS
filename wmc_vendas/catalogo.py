@@ -19,6 +19,22 @@ _SUFIXO = re.compile(
     r'SP|RS|SC|RJ|CE|PR|MT|MG|BA|PE)\b', re.I)
 
 
+# redes em que TODO cliente exige OC, mesmo sem a marca no cadastro (11 = REDE TRAPEZIO)
+REDES_EXIGEM_OC = {11}
+
+
+def exige_oc(cli):
+    """True se o cliente precisa do número da OC: marca 'exige OC' no cadastro ou rede da lista."""
+    if not cli:
+        return False
+    if str(cli.get('EXIGIR_OC') or '').upper() == 'T':
+        return True
+    try:
+        return int(cli.get('CODREDE')) in REDES_EXIGEM_OC
+    except (TypeError, ValueError):
+        return False
+
+
 def nome_base(nome):
     """Nome da pessoa sem o sufixo da empresa (ex. 'MATEUS FILIAL SC' -> 'MATEUS')."""
     return re.sub(r'\s+', ' ', _SUFIXO.sub('', nome or '')).strip().upper()
@@ -336,6 +352,11 @@ class Catalogo:
 
     def vendedor(self, cod):
         return self.vendedores.get(str(cod).strip())
+
+    def vendedor_do_cliente(self, cod):
+        """Vendedor do cadastro do cliente, se estiver ativo; None se não tiver (o lançador escolhe)."""
+        v = (self.cliente(cod) or {}).get('CODVENDEDOR')
+        return int(v) if v not in (None, '') and self.vendedor(v) else None
 
     def lista_do_cliente(self, cod):
         """Código da lista de preço que o cliente costuma usar (do histórico), ou None."""

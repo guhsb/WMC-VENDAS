@@ -6,7 +6,7 @@ Para cada item resolve o produto (NCM, preço, estoque) e a empresa de lançamen
 Quando o mesmo pedido tem itens de empresas diferentes, divide em um pedido por empresa.
 Valida cliente, produto, estoque e preço mínimo e acumula avisos/erros — nada é enviado aqui.
 """
-from .catalogo import Catalogo
+from .catalogo import Catalogo, exige_oc
 from .colunas import EMPRESAS
 from .regras import Regras
 
@@ -37,8 +37,7 @@ class Montador:
             if str(cliente.get('SITUACAO') or 'A').upper() == 'I':
                 erros.append('Cliente inativo.')
 
-        if cliente is not None and str(cliente.get('EXIGIR_OC') or '').upper() == 'T' \
-                and not str(pb.get('oc') or '').strip():
+        if cliente is not None and exige_oc(cliente) and not str(pb.get('oc') or '').strip():
             erros.append('Este cliente exige o número da OC (ordem de compra) — preencha o campo OC.')
 
         if cliente is not None and not (_int(pb.get('cpagto')) or cliente.get('CODCPAGTO')):
