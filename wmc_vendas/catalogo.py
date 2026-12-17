@@ -108,7 +108,8 @@ def gerar_cache():
     clientes = _consultar("""
         select c.CODCLIENTE, c.NOME, c.SITUACAO, c.STATUS_FINAN, c.CODCPAGTO, c.CODPORTADOR,
                c.CODVENDEDOR, c.CODEMPRESA, c.BLOQUEIOSEFAZ, c.EXIGIR_OC, c.CODREDE, c.CODSEGMENTO, c.CONTRIBUINTE,
-               ci.UF, c.ID, c.CNPJ, c.FANTASIA, rd.DESCRICAO as REDE, c.CODCIDADE
+               ci.UF, c.ID, c.CNPJ, c.FANTASIA, rd.DESCRICAO as REDE, c.CODCIDADE,
+               c.ENDERECO, c.NUMERO, c.CEP, ci.CIDADE, c.FONE1
         from CLIENTES c left join CIDADES ci on ci.CODCIDADE=c.CODCIDADE
         left join REDES rd on rd.CODREDE=c.CODREDE""")
     _salvar('clientes.json', clientes, 'CODCLIENTE')
