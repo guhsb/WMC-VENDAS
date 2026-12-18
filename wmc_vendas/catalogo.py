@@ -17,6 +17,8 @@ from .locais import DADOS, REGRAS  # noqa: E402  (pastas: projeto ou %APPDATA% n
 _SUFIXO = re.compile(
     r'\b(FILIAL|FREEDOM|CABLE\s*BOX|CB\s*FREEDOM|MATRIZ|CELULARES?|TECH|LTDA|DISTRIBUICAO|'
     r'SP|RS|SC|RJ|CE|PR|MT|MG|BA|PE)\b', re.I)
+# códigos de venda especial que ficam SEPARADOS da pessoa (ex. LUCAS DISTRIBUICAO FREEDOM, LUCAS ATACADO)
+_A_PARTE = re.compile(r'\b(DISTRIBUI\w*|ATACADO)\b', re.I)
 
 
 # redes em que TODO cliente exige OC, mesmo sem a marca no cadastro (11 = REDE TRAPEZIO)
@@ -238,6 +240,18 @@ def gerar_cache():
     except Exception as e:
         print('vendedores por cliente falhou:', e)
 
+    # última visita de cada vendedor em cada cliente (app do celular, VISITAS_ANDROID), 180 dias.
+    # Qualquer visita vale (concluída ou não, positiva ou não): o que importa é ter ido ao cliente.
+    try:
+        vis = {}
+        for r in _consultar("""select CODCLIENTE, CODVENDEDOR, max(DATA) D from VISITAS_ANDROID
+                where DATA >= current_date-180 and CODCLIENTE is not null and CODVENDEDOR is not null
+                group by CODCLIENTE, CODVENDEDOR"""):
+            vis.setdefault(str(r['CODCLIENTE']), {})[str(r['CODVENDEDOR'])] = str(r['D'])[:10]
+        _dump('visitas.json', vis)
+    except Exception as e:
+        print('visitas falhou:', e)
+
     # regras fiscais do ERP (ICMS-ST / FCP-ST estimado no pedido)
     from .fiscal import gerar as gerar_fiscal
     _dump('fiscal.json', gerar_fiscal(_consultar))
@@ -273,6 +287,7 @@ class Catalogo:
         self.cliente_lista = self._ler('cliente_lista.json', obrigatorio=False)  # {cliente: codlista}
         self.promocoes = self._ler('promocoes.json', obrigatorio=False) or {'nomes': {}, 'prods': {}, 'eleg': {}}
         self.cli_vendedores = self._ler('cli_vendedores.json', obrigatorio=False) or {}   # {cliente: [vends]}
+        self.visitas = self._ler('visitas.json', obrigatorio=False) or {}   # {cliente: {vend: 'aaaa-mm-dd'}}
         from .fiscal import Fiscal
         self.fiscal = Fiscal(self._ler('fiscal.json', obrigatorio=False))
         self._indexar_vendedores()
@@ -336,13 +351,49 @@ class Catalogo:
         self.pessoa_de[cod] = nome base ; self.pessoas[base] = {empresa: cod}."""
         self.pessoa_de = {}
         self.pessoas = {}
+        fixa = self._mesma_pessoa()
         for cod, v in self.vendedores.items():
-            base = nome_base(v.get('NOME'))
+            base = fixa.get(str(cod))
+            if not base and _A_PARTE.search(v.get('NOME') or ''):
+                # DISTRIBUIÇÃO / ATACADO = venda especial (valores diferentes): código fica sozinho,
+                # nunca troca de empresa nem se junta aos outros códigos da pessoa
+                base = f'CODIGO {cod}'
+            base = base or nome_base(v.get('NOME'))
             emp = v.get('CODEMPRESA')
             self.pessoa_de[str(cod)] = base
             self.pessoas.setdefault(base, {})
             # se a pessoa já tem código nessa empresa, mantém o primeiro (ambiguidade p/ o usuário ajustar)
             self.pessoas[base].setdefault(emp, int(cod))
+
+    @staticmethod
+    def _mesma_pessoa():
+        """{código: pessoa} da planilha 'Mesma Pessoa.xlsx' (nome no WMC não diz de quem é o código,
+        ex. 100 LUCAS FREEDOM FILIAL RS = LUCAS SUPERVISOR). Sem planilha = {}."""
+        cam = os.path.join(REGRAS, 'Mesma Pessoa.xlsx')
+        if not os.path.exists(cam):
+            return {}
+        fixa = {}
+        try:
+            from openpyxl import load_workbook
+            ws = load_workbook(cam, read_only=True, data_only=True).active
+            for r in ws.iter_rows(min_row=5, values_only=True):
+                if not r or r[0] in (None, '') or len(r) < 2 or not str(r[1] or '').strip():
+                    continue
+                try:
+                    fixa[str(int(float(r[0])))] = nome_base(str(r[1]))
+                except (TypeError, ValueError):
+                    continue
+        except Exception as e:
+            print('tabela Mesma Pessoa com problema:', e)
+        return fixa
+
+    def empresa_fixa_do_vendedor(self, cod):
+        """Código de DISTRIBUIÇÃO da Cable Box (1) ou CB Freedom (4), ex. 211/214 -> 4, 213/216 -> 1:
+        escolher esse vendedor = o pedido inteiro vai por essa empresa. Demais = None."""
+        v = self.vendedor(cod) if cod not in (None, '') else None
+        if v and _A_PARTE.search(v.get('NOME') or '') and v.get('CODEMPRESA') in (1, 4):
+            return v['CODEMPRESA']
+        return None
 
     def produto(self, cod):
         return self.produtos.get(str(cod).strip())
@@ -368,13 +419,33 @@ class Catalogo:
 
     # códigos "coringa" que aparecem junto do vendedor de verdade em muitos clientes
     VEND_CORINGA = {284, 217}   # VENDEDOR RESGATE, TRANSFERÊNCIA
+    # ASSISTENTES que lançam pedidos para os vendedores (não aparecem como vendedor do pedido)
+    ASSISTENTES = {291, 292, 293}   # FERNANDA, CAROL BOHUN, LUANY
+
+    def ultima_visita(self, cod_cliente, cod_vendedor):
+        """Data (date) da última visita da PESSOA do vendedor ao cliente (qualquer empresa:
+        LUCAS SC conta para LUCAS); None se não visitou nos últimos 180 dias."""
+        from datetime import date
+        if cod_vendedor in (None, ''):
+            return None
+        base = self.pessoa_de.get(str(cod_vendedor))
+        datas = [d for v, d in self.visitas.get(str(cod_cliente).strip(), {}).items()
+                 if str(v) == str(cod_vendedor) or (base and self.pessoa_de.get(str(v)) == base)]
+        return date.fromisoformat(max(datas)) if datas else None
+
+    def dias_sem_visita(self, cod_cliente, cod_vendedor):
+        """Dias desde a última visita (0 = hoje); None se não visitou nos últimos 180 dias."""
+        from datetime import date
+        d = self.ultima_visita(cod_cliente, cod_vendedor)
+        return None if d is None else (date.today() - d).days
 
     def vendedor_do_cliente(self, cod):
         """Vendedor do cliente pela CLI_VENDEDORES (igual ao WMC). Se for uma pessoa só (mesmo que
         com código em várias empresas, ex. EDUARDO e EDUARDO FILIAL SC) devolve o código dela na
         Freedom (empresa 2) — a filial é trocada sozinha na montagem. Pessoas diferentes = None
         (o lançador escolhe). Sem CLI_VENDEDORES: CLIENTES.CODVENDEDOR se ativo."""
-        cods = [int(v) for v in self.cli_vendedores.get(str(cod).strip(), []) if self.vendedor(v)]
+        cods = [int(v) for v in self.cli_vendedores.get(str(cod).strip(), [])
+                if self.vendedor(v) and int(v) not in self.ASSISTENTES]
         if not cods:
             v = (self.cliente(cod) or {}).get('CODVENDEDOR')
             return int(v) if v not in (None, '') and self.vendedor(v) else None

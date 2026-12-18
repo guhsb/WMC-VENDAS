@@ -16,7 +16,7 @@ import webbrowser
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .acessos import Acessos
-from .catalogo import Catalogo, exige_oc
+from .catalogo import Catalogo, exige_oc, nome_base
 from .colunas import EMPRESAS, EMPRESAS_AUTO, FRETE, MATRIZ, TIPOS
 from .montar import Montador
 from . import controle
@@ -133,6 +133,32 @@ def chip(texto, cor_fundo, cor_texto):
     return l
 
 
+def dias_visita():
+    """Quantos dias contam como 'visitou' (escolhido na tela; padrão 30). Guardado no PC."""
+    try:
+        return max(1, min(180, int(QtCore.QSettings('WMC Vendas', 'WMC Vendas').value('dias_visita', 30))))
+    except (TypeError, ValueError):
+        return 30
+
+
+def salvar_dias_visita(n):
+    QtCore.QSettings('WMC Vendas', 'WMC Vendas').setValue('dias_visita', int(n))
+
+
+def situacao_visita(cat, cliente, vend, dias):
+    """(texto, cor, visitou?) da visita do vendedor ao cliente no período. Coringas (RESGATE,
+    TRANSFERÊNCIA) não visitam: aparece só um traço."""
+    if vend is None:
+        return '', '#7b879e', False
+    if int(vend) in cat.VEND_CORINGA:
+        return '— (não visita)', '#7b879e', True
+    d = cat.dias_sem_visita(cliente, vend)
+    if d is not None and d <= dias:
+        return ('✔ visitou hoje' if d == 0 else f'✔ visitou há {d} dia(s)'), '#067a54', True
+    ult = cat.ultima_visita(cliente, vend)
+    return (f'✖ sem visita em {dias} d (últ. {ult:%d/%m})' if ult else f'✖ sem visita em {dias} d'), '#b91c1c', False
+
+
 def botao_lixo(dica='Remover'):
     """Botão de lixeira (mesmo visual em todas as tabelas)."""
     bt = QtWidgets.QPushButton('🗑'); bt.setFixedSize(30, 28); bt.setToolTip(dica)
@@ -148,6 +174,8 @@ def popular_vendedores(combo, cat, perfil, texto_vazio='— escolher vendedor �
     combo.clear()
     combo.addItem(texto_vazio, None)
     for cod, vd in sorted(cat.vendedores.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+        if int(cod) in cat.ASSISTENTES:
+            continue   # assistentes lançam para os vendedores; não são vendedor do pedido
         if perfil is None or perfil.pode_vendedor(cod):
             combo.addItem(f"{vd.get('NOME')} ({cod})", int(cod))
 
@@ -399,6 +427,7 @@ class Janela(QtWidgets.QMainWindow):
         self._completer(self.ed_cliente, self._lista_clientes())
         self.ed_cliente.textChanged.connect(self._cliente_mudou)
         self.lbl_cliente = QtWidgets.QLabel('—'); self.lbl_cliente.setStyleSheet('color:#4b5875')
+        self.lbl_visita = QtWidgets.QLabel(''); self.lbl_visita.setStyleSheet('color:#7b879e')
 
         self.cb_tipo = QtWidgets.QComboBox()
         for k, v in TIPOS.items():
@@ -406,7 +435,10 @@ class Janela(QtWidgets.QMainWindow):
 
         self.cb_vendedor = QtWidgets.QComboBox(); self.cb_vendedor.setMinimumWidth(240)
         popular_vendedores(self.cb_vendedor, self.cat, self.perfil)
+        self._empresa_pelo_vendedor = None   # empresa posta sozinha por vendedor de distribuição
+        self.cb_vendedor.currentIndexChanged.connect(self._vendedor_empresa_fixa)
         self.cb_vendedor.currentIndexChanged.connect(self._reavaliar)
+        self.cb_vendedor.currentIndexChanged.connect(lambda _=0: self._mostrar_visita())
 
         # a lista de preço é definida pelo CLIENTE (automático), não se escolhe
         self._lista_cliente = None  # código da lista do cliente atual
@@ -418,6 +450,7 @@ class Janela(QtWidgets.QMainWindow):
         wc = QtWidgets.QWidget(); vc = QtWidgets.QVBoxLayout(wc); vc.setContentsMargins(0, 0, 0, 0); vc.setSpacing(3)
         vc.addWidget(QtWidgets.QLabel(''))  # alinhamento
         vc.addWidget(self.lbl_cliente)
+        vc.addWidget(self.lbl_visita)
         g.addWidget(wc, 1, 2, 1, 2)
         self.lbl_lista = QtWidgets.QLabel('💲 O preço vem automático (promoção → lista do cliente → sistema)')
         self.lbl_lista.setStyleSheet('color:#7b879e')
@@ -558,8 +591,23 @@ class Janela(QtWidgets.QMainWindow):
             self._sugerir_lista(cod)
             self._sugerir_cpagto(cli)
             self._sugerir_vendedor(cod)
+        self._mostrar_visita()
         self._previa_produto()
         self._reavaliar()
+
+    def _mostrar_visita(self):
+        """Embaixo do cliente: o vendedor escolhido visitou este cliente no período?"""
+        if not hasattr(self, 'lbl_visita'):
+            return
+        cod = self._codigo(self.ed_cliente.text())
+        vend = self.cb_vendedor.currentData()
+        if not cod or not self.cat.cliente(cod) or vend is None:
+            self.lbl_visita.setText(''); return
+        dias = dias_visita()
+        t, cor, visitou = situacao_visita(self.cat, cod, vend, dias)
+        extra = '' if visitou else '  ·  perde a venda: lance p/ o RESGATE ou o gestor'
+        self.lbl_visita.setText(f'🚶 Visita: {t}{extra}')
+        self.lbl_visita.setStyleSheet(f'color:{cor}')
 
     def _sugerir_vendedor(self, cod_cliente):
         """Puxa o vendedor do cadastro do cliente (se ativo e liberado no perfil); senão deixa o atual."""
@@ -718,6 +766,21 @@ class Janela(QtWidgets.QMainWindow):
                       for it in self.itens]}
 
     # --------------------------------------------------------- carregar orçamento
+    def _vendedor_empresa_fixa(self, *_):
+        """Vendedor de distribuição Cable Box/CB Freedom (211, 213, 214, 216) -> empresa do topo vai
+        sozinha para a empresa dele. Ao trocar para outro vendedor, volta a 'o programa decide'
+        (só se fomos nós que pusemos)."""
+        fixa = self.cat.empresa_fixa_do_vendedor(self.cb_vendedor.currentData())
+        atual = self.cb_empresa.currentData()
+        self.cb_empresa.blockSignals(True)
+        if fixa:
+            self._por_dado(self.cb_empresa, fixa)
+            self._empresa_pelo_vendedor = fixa
+        elif self._empresa_pelo_vendedor is not None and atual == self._empresa_pelo_vendedor:
+            self.cb_empresa.setCurrentIndex(0)
+            self._empresa_pelo_vendedor = None
+        self.cb_empresa.blockSignals(False)
+
     @staticmethod
     def _por_dado(combo, valor):
         """Seleciona no combo o item cujo dado = valor (compara como texto)."""
@@ -1148,7 +1211,9 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         v.addWidget(QtWidgets.QLabel(
             'Marque os clientes à esquerda. À direita confira o <b>vendedor</b> (vem do cadastro do cliente; '
             'em branco = escolha) e a <b>OC</b> — <b style="color:#b91c1c">vermelho</b> = OC obrigatória. '
-            'Itens para filial vão automático para o mesmo vendedor na filial (ex. LUCAS → LUCAS SC).'))
+            'Itens para filial vão automático para o mesmo vendedor na filial (ex. LUCAS → LUCAS SC). '
+            '<b>Visita:</b> se o vendedor do cliente não esteve no cliente no período, ele fica em branco '
+            '(escolha o RESGATE ou o gestor).'))
         corpo = QtWidgets.QHBoxLayout(); corpo.setSpacing(12)
 
         # ---- esquerda: buscar e marcar
@@ -1181,17 +1246,25 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         dir_ = QtWidgets.QVBoxLayout()
         topo = QtWidgets.QHBoxLayout()
         self.lbl_sel = QtWidgets.QLabel('0 clientes'); self.lbl_sel.setStyleSheet('font-weight:700')
-        topo.addWidget(self.lbl_sel); topo.addStretch()
+        topo.addWidget(self.lbl_sel); topo.addSpacing(14)
+        topo.addWidget(QtWidgets.QLabel('Visita nos últimos'))
+        self.sp_dias = QtWidgets.QSpinBox(); self.sp_dias.setRange(1, 180); self.sp_dias.setValue(dias_visita())
+        self.sp_dias.setSuffix(' dias'); self.sp_dias.setMinimumWidth(90)
+        self.sp_dias.setToolTip('Vendedor que não visitou o cliente nesse período perde a venda (fica em branco)')
+        self.sp_dias.valueChanged.connect(self._mudou_dias)
+        topo.addWidget(self.sp_dias); topo.addStretch()
         topo.addWidget(QtWidgets.QLabel('Vendedor p/ os em branco:'))
         self.cb_vazios = QtWidgets.QComboBox(); popular_vendedores(self.cb_vazios, self.cat, perfil)
         topo.addWidget(self.cb_vazios)
         b_ap = QtWidgets.QPushButton('Aplicar'); b_ap.setObjectName('sec'); b_ap.clicked.connect(self._aplicar_vazios)
         topo.addWidget(b_ap); dir_.addLayout(topo)
-        self.tab = QtWidgets.QTableWidget(0, 4)
-        self.tab.setHorizontalHeaderLabels(['Cliente', 'Vendedor', 'Nº OC', ''])
+        self.tab = QtWidgets.QTableWidget(0, 5)
+        self.tab.setHorizontalHeaderLabels(['Cliente', 'Vendedor', 'Visita', 'Nº OC', ''])
         hh = self.tab.horizontalHeader()
         hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.tab.setColumnWidth(1, 260); self.tab.setColumnWidth(2, 150); self.tab.setColumnWidth(3, 44)
+        self.tab.setColumnWidth(1, 230); self.tab.setColumnWidth(2, 290); self.tab.setColumnWidth(3, 120)
+        self.tab.setWordWrap(False)
+        self.tab.setColumnWidth(4, 44)
         self.tab.verticalHeader().setVisible(False)
         self.tab.verticalHeader().setDefaultSectionSize(40)
         # campos dentro da tabela: mais baixos que os do resto da tela (senão ficam cortados)
@@ -1208,6 +1281,9 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         bb.addStretch(); bb.addWidget(cancel); bb.addWidget(ok); v.addLayout(bb)
 
         self._linhas = {}   # cliente -> (combo vendedor, campo OC, exige)
+        self._vis = {}      # cliente -> célula da visita
+        self._sug = {}      # cliente -> vendedor do cadastro (sugerido)
+        self._auto = set()  # clientes cujo vendedor a pessoa ainda não mexeu (segue a regra da visita)
         self.lista.itemChanged.connect(self._mudou_marca)
         for c, (vend, oc) in (inicial or {}).items():
             if c in self._todos:
@@ -1216,6 +1292,7 @@ class DialogVariosPedidos(QtWidgets.QDialog):
                 i = cb.findData(vend) if vend is not None else -1
                 if i >= 0:
                     cb.setCurrentIndex(i)
+                self._auto.discard(c)       # já escolhido antes: respeita
                 ed.setText(oc or '')
 
     # ---- esquerda
@@ -1260,33 +1337,68 @@ class DialogVariosPedidos(QtWidgets.QDialog):
             it.setForeground(QtGui.QColor('#b91c1c')); it.setToolTip('Este cliente exige OC')
         self.tab.setItem(r, 0, it)
         cb = QtWidgets.QComboBox(); popular_vendedores(cb, self.cat, self.perfil)
-        vend = self.cat.vendedor_do_cliente(c)
-        i = cb.findData(vend) if vend is not None else -1
-        cb.setCurrentIndex(max(i, 0))
         self.tab.setCellWidget(r, 1, cb)
+        vi = QtWidgets.QTableWidgetItem(''); vi.setFlags(vi.flags() & ~QtCore.Qt.ItemIsEditable)
+        self.tab.setItem(r, 2, vi); self._vis[c] = vi
+        self._sug[c] = self.cat.vendedor_do_cliente(c)
+        self._auto.add(c)
         ed = QtWidgets.QLineEdit(); ed.setPlaceholderText('OBRIGATÓRIA' if exige else 'opcional')
         if exige:
             ed.setStyleSheet('QLineEdit{border:1px solid #b91c1c}')
             pal = ed.palette(); pal.setColor(QtGui.QPalette.PlaceholderText, QtGui.QColor('#d46a6a')); ed.setPalette(pal)
-        self.tab.setCellWidget(r, 2, ed)
+        self.tab.setCellWidget(r, 3, ed)
         bx = botao_lixo('Tirar este cliente')
         bx.clicked.connect(lambda _=False, cc=c: self._todos[cc].setCheckState(QtCore.Qt.Unchecked))
-        self.tab.setCellWidget(r, 3, bx)
+        self.tab.setCellWidget(r, 4, bx)
         self._linhas[c] = (cb, ed, exige)
+        self._aplicar_regra(c)
+        cb.currentIndexChanged.connect(lambda _=0, cc=c: self._mostrar_visita(cc))
+        cb.activated.connect(lambda _=0, cc=c: self._auto.discard(cc))   # a pessoa escolheu: respeita
 
     def _tirar_linha(self, c):
         for r in range(self.tab.rowCount()):
             if self.tab.item(r, 0).data(QtCore.Qt.UserRole) == c:
                 self.tab.removeRow(r); break
-        self._linhas.pop(c, None)
+        self._linhas.pop(c, None); self._vis.pop(c, None); self._sug.pop(c, None); self._auto.discard(c)
+
+    def _aplicar_regra(self, c):
+        """Vendedor do cadastro só fica se visitou o cliente no período; senão em branco."""
+        cb = self._linhas[c][0]
+        sug = self._sug.get(c)
+        _t, _cor, visitou = situacao_visita(self.cat, c, sug, self.sp_dias.value())
+        i = cb.findData(sug) if (sug is not None and visitou) else -1
+        cb.blockSignals(True); cb.setCurrentIndex(max(i, 0)); cb.blockSignals(False)
+        self._mostrar_visita(c)
+
+    def _mostrar_visita(self, c):
+        cb = self._linhas[c][0]; vi = self._vis[c]
+        vend = cb.currentData(); dias = self.sp_dias.value()
+        if vend is None and self._sug.get(c) is not None:
+            sug = self._sug[c]
+            t, _cor, _v = situacao_visita(self.cat, c, sug, dias)
+            nome = nome_base((self.cat.vendedor(sug) or {}).get('NOME')) or str(sug)
+            vi.setText(f"{nome.split(' ')[0]}: {t}"); vi.setForeground(QtGui.QColor('#b91c1c'))
+            vi.setToolTip(f'O vendedor do cliente ({nome}) não visitou nos últimos {dias} dias: '
+                          'perde a venda. Escolha o RESGATE ou o gestor.')
+            return
+        t, cor, _v = situacao_visita(self.cat, c, vend, dias)
+        vi.setText(t); vi.setForeground(QtGui.QColor(cor)); vi.setToolTip(t)
+
+    def _mudou_dias(self, n):
+        salvar_dias_visita(n)
+        for c in list(self._linhas):
+            if c in self._auto:
+                self._aplicar_regra(c)
+            else:
+                self._mostrar_visita(c)
 
     def _aplicar_vazios(self):
         cod = self.cb_vazios.currentData()
         if cod is None:
             return
-        for cb, _ed, _e in self._linhas.values():
+        for c, (cb, _ed, _e) in self._linhas.items():
             if cb.currentData() is None:
-                cb.setCurrentIndex(cb.findData(cod))
+                cb.setCurrentIndex(cb.findData(cod)); self._auto.discard(c)
 
     def _ok(self):
         if not self._linhas:
@@ -1596,6 +1708,8 @@ class DialogUsuario(QtWidgets.QDialog):
         self.lista = QtWidgets.QListWidget()
         marcados = set((reg or {}).get('vendedores', []))
         for cod, vd in sorted(cat.vendedores.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+            if int(cod) in cat.ASSISTENTES:
+                continue
             it = QtWidgets.QListWidgetItem(f"{vd.get('NOME')} ({cod})")
             it.setData(QtCore.Qt.UserRole, int(cod))
             it.setCheckState(QtCore.Qt.Checked if int(cod) in marcados else QtCore.Qt.Unchecked)

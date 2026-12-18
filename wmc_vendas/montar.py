@@ -47,10 +47,16 @@ class Montador:
         if vendedor is None:
             erros.append('Falta o vendedor.')
 
+        # vendedor de distribuição da Cable Box / CB Freedom (211, 213, 214, 216): pedido todo por essa empresa
+        emp_forcada = pb.get('empresa')
+        fixa = self.cat.empresa_fixa_do_vendedor(vendedor)
+        if fixa and emp_forcada in (None, ''):
+            emp_forcada = fixa
+
         # resolve itens e agrupa por empresa
         por_empresa = {}
         for it in pb.get('itens', []):
-            r = self._resolver_item(it, uf, pb.get('empresa'), cliente, vendedor)
+            r = self._resolver_item(it, uf, emp_forcada, cliente, vendedor)
             if r['erro']:
                 erros.append(r['erro'])
                 continue

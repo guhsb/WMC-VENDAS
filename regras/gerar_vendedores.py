@@ -42,7 +42,7 @@ def linhas():
             emp = uf_emp[m.group(1)]          # nome manda: 'PAULA FREEDOM SC' -> filial SC
         if emp is None:
             continue
-        grupos[(nome_base(nome), emp)].append(cod)
+        grupos[(cat.pessoa_de.get(str(cod)) or nome_base(nome), emp)].append(cod)
     saida = []
     for (p, emp), cods in sorted(grupos.items()):
         cod = max(cods, key=lambda c: (hist.get(c, 0), -c))
