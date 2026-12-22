@@ -180,6 +180,15 @@ def popular_vendedores(combo, cat, perfil, texto_vazio='— escolher vendedor �
             combo.addItem(f"{vd.get('NOME')} ({cod})", int(cod))
 
 
+FECHANDO_TUDO = False   # interruptor do GitHub mandou fechar: telas não perguntam nada
+
+
+def fechar_tudo():
+    global FECHANDO_TUDO
+    FECHANDO_TUDO = True
+    QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+
+
 class Janela(QtWidgets.QMainWindow):
     def __init__(self, catalogo=None, regras=None, vendedor_padrao=None, modo='pedido', perfil=None, pai=None,
                  varios=False):
@@ -291,6 +300,12 @@ class Janela(QtWidgets.QMainWindow):
             b_esp.clicked.connect(self._espelho_cliente)
             h.addWidget(b_salvar); h.addWidget(b_esp)
         else:
+            if not self.modo_varios:
+                b_guardar = QtWidgets.QPushButton('💾 Salvar como orçamento'); b_guardar.setObjectName('sec')
+                b_guardar.setToolTip('Guarda este pedido em "Meus orçamentos" para terminar depois '
+                                     '(Orçamentos → Virar pedido)')
+                b_guardar.clicked.connect(self._guardar_pedido)
+                h.addWidget(b_guardar)
             self.b_conf = QtWidgets.QPushButton('✓ Conferir pedido')
             self.b_conf.clicked.connect(self._conferir_atual)
             h.addWidget(self.b_conf)
@@ -329,11 +344,58 @@ class Janela(QtWidgets.QMainWindow):
         bruto = self._pedido_bruto(cod, 'orcamento')
         self._orc_numero = orc_mod.salvar(bruto, cli.get('NOME'), self._total_atual(),
                                           numero=getattr(self, '_orc_numero', None))
+        self._assinatura_salva = self._assinatura()
         if avisar:
             QtWidgets.QMessageBox.information(self, 'Orçamento salvo',
                                              f'Orçamento {self._orc_numero} salvo.\n'
                                              'Você acha ele em "Meus orçamentos".')
         return self._orc_numero
+
+    def _assinatura(self):
+        """Retrato do que está na tela (p/ saber se mudou depois de salvar)."""
+        import json
+        cod = self._codigo(self.ed_cliente.text())
+        try:
+            return json.dumps(self._pedido_bruto(cod, 'orcamento'), sort_keys=True, default=str)
+        except Exception:
+            return None
+
+    def _guardar_pedido(self, avisar=True):
+        """Pedido grande que não dá para terminar agora: guarda como orçamento."""
+        num = self._salvar_orcamento(avisar=False)
+        if not num:
+            return None
+        if avisar:
+            QtWidgets.QMessageBox.information(
+                self, 'Pedido guardado',
+                f'Pedido guardado como orçamento {num}.\n\n'
+                'Para continuar depois: menu Orçamentos → escolha o orçamento → "Virar pedido".\n'
+                'Nada foi enviado ao WMC.')
+        return num
+
+    def closeEvent(self, ev):
+        """Fechando com itens que não foram enviados nem guardados: oferece guardar como orçamento."""
+        if (FECHANDO_TUDO or getattr(self, '_enviado', False) or not self.itens
+                or self.modo_varios
+                or getattr(self, '_assinatura_salva', None) == self._assinatura()):
+            return super().closeEvent(ev)
+        quem = 'orçamento' if self.modo == 'orcamento' else 'pedido'
+        caixa = QtWidgets.QMessageBox(self)
+        caixa.setIcon(QtWidgets.QMessageBox.Question)
+        caixa.setWindowTitle('Sair sem salvar?')
+        caixa.setText(f'Este {quem} tem {len(self.itens)} item(ns) que ainda não foram salvos.\n\n'
+                      'Quer guardar como orçamento para terminar depois?')
+        b_sim = caixa.addButton('💾 Guardar e sair', QtWidgets.QMessageBox.AcceptRole)
+        caixa.addButton('Sair sem guardar', QtWidgets.QMessageBox.DestructiveRole)
+        b_volta = caixa.addButton('Voltar', QtWidgets.QMessageBox.RejectRole)
+        caixa.setDefaultButton(b_sim)
+        caixa.exec()
+        clic = caixa.clickedButton()
+        if clic is b_volta or clic is None:
+            return ev.ignore()
+        if clic is b_sim and not self._guardar_pedido(avisar=False):
+            return ev.ignore()   # faltou cliente etc.: fica na tela
+        return super().closeEvent(ev)
 
     def _espelho_cliente(self):
         num = self._salvar_orcamento(avisar=False)
@@ -494,12 +556,15 @@ class Janela(QtWidgets.QMainWindow):
         hh.setSectionResizeMode(7, QtWidgets.QHeaderView.Stretch)
         self.tab.setColumnWidth(8, 40)
         self.tab.verticalHeader().setVisible(False)
-        self.tab.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        # só a coluna Qtde é editável na própria tabela (clicar e digitar; Enter confirma)
+        T = QtWidgets.QAbstractItemView
+        self.tab.setEditTriggers(T.DoubleClicked | T.EditKeyPressed | T.AnyKeyPressed | T.SelectedClicked)
         self.tab.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.tab.cellDoubleClicked.connect(self._editar_preco)  # duplo-clique muda o preço
+        self.tab.itemChanged.connect(self._qtde_editada)
         self.tab.setMinimumHeight(260)   # sempre mostra umas 6 linhas; janela pequena = rola a tela
         v.addWidget(self.tab, 1)
-        dica = QtWidgets.QLabel('Dica: dê duplo-clique num item para mudar o preço à mão.')
+        dica = QtWidgets.QLabel('Dica: clique na quantidade e digite para mudar · duplo-clique no item muda o preço à mão.')
         dica.setStyleSheet('color:#7b879e;font-size:11.5px'); v.addWidget(dica)
 
         # resumo por empresa (chips)
@@ -591,6 +656,7 @@ class Janela(QtWidgets.QMainWindow):
             self._sugerir_lista(cod)
             self._sugerir_cpagto(cli)
             self._sugerir_vendedor(cod)
+            self._reprecificar()
         self._mostrar_visita()
         self._previa_produto()
         self._reavaliar()
@@ -615,6 +681,15 @@ class Janela(QtWidgets.QMainWindow):
         i = self.cb_vendedor.findData(v) if v is not None else -1
         if i >= 0:
             self.cb_vendedor.setCurrentIndex(i)
+
+    def _reprecificar(self):
+        """Trocou o cliente (ex.: pedido duplicado): itens com preço automático pegam o preço
+        DESTE cliente (promoção > lista > venda). Preço digitado à mão fica como está."""
+        for it in self.itens:
+            if not it.get('auto'):
+                continue
+            prod = self.cat.produto(it['cod']) or {}
+            it['preco'], it['lista_txt'], it['promo_maior'] = self._preco_auto(it['cod'], prod)
 
     def _sugerir_cpagto(self, cli):
         """Pré-seleciona condição de pagamento e portador do cadastro do cliente (pode trocar)."""
@@ -727,7 +802,7 @@ class Janela(QtWidgets.QMainWindow):
         self.itens.append({'cod': cod, 'desc': prod.get('PRODUTO'), 'ncm': prod.get('COD_NCM'),
                            'grupo': prod.get('CODGRUPO'), 'familia': prod.get('CODFAMILIA'),
                            'qtde': qtde, 'preco': preco, 'lista_txt': txt_l,
-                           'promo_maior': promo_maior,
+                           'promo_maior': promo_maior, 'auto': not preco_digitado,
                            'pmin': _f(prod.get('PRECOMINIMO')), 'estoque': _f(prod.get('ESTOQUEATUAL'))})
         self.ed_prod.clear(); self.ed_qtde.clear(); self.sp_preco.setValue(0)
         self.previa.setVisible(False); self.ed_prod.setFocus()
@@ -737,14 +812,29 @@ class Janela(QtWidgets.QMainWindow):
         if 0 <= i < len(self.itens):
             del self.itens[i]; self._reavaliar()
 
-    def _editar_preco(self, row, _col):
-        if not (0 <= row < len(self.itens)):
+    def _qtde_editada(self, cel):
+        """Quantidade digitada direto na tabela (coluna Qtde)."""
+        if cel.column() != 3 or not (0 <= cel.row() < len(self.itens)):
+            return
+        it = self.itens[cel.row()]
+        q = _qtde(cel.text())
+        if q and q != it['qtde']:
+            it['qtde'] = q
+        elif not q:
+            QtWidgets.QMessageBox.warning(self, 'Quantidade',
+                                          'Quantidade inválida. Para tirar o item use a lixeira.')
+        # redesenha depois que o editor terminar (não mexe na tabela dentro do próprio sinal)
+        QtCore.QTimer.singleShot(0, self._reavaliar)
+
+    def _editar_preco(self, row, col):
+        if not (0 <= row < len(self.itens)) or col == 3:   # coluna Qtde edita na própria célula
             return
         it = self.itens[row]
         novo, ok = QtWidgets.QInputDialog.getDouble(
             self, 'Mudar preço', f"{it['desc']}\n\nNovo preço (R$):", it['preco'], 0, 9999999, 2)
         if ok:
             it['preco'] = novo; it['lista_txt'] = 'preço que você digitou'; it['promo_maior'] = False
+            it['auto'] = False
             self._reavaliar()
 
     # --------------------------------------------------------- Excel / massa
@@ -824,6 +914,8 @@ class Janela(QtWidgets.QMainWindow):
             self._orc_numero = orc_numero
             self.setWindowTitle(self.windowTitle() + f' — {orc_numero}')
         self._reavaliar()
+        if orc_numero:
+            self._assinatura_salva = self._assinatura()   # abriu salvo: fechar sem mexer não pergunta
 
     def _conferir(self, pedidos_montados):
         if not pedidos_montados:
@@ -839,10 +931,47 @@ class Janela(QtWidgets.QMainWindow):
             if ok and all(p.get('enviado') for p in ok):
                 orc_mod.marcar_virou_pedido(num, [p['enviado'] for p in ok])
                 self._orc_numero = None
-        # enviou tudo: fecha a tela do pedido para não mandar de novo sem querer
+        # enviou tudo: oferece DUPLICAR (igual ao WMC); senão fecha para não mandar de novo sem querer
         if self.modo == 'pedido' and dlg.tudo_enviado:
+            numeros = [str(p['enviado']) for p in pedidos_montados if p.get('enviado')]
+            if not self.modo_varios and self._perguntar_duplicar(numeros):
+                self._duplicar(numeros)
+                return
             self._enviado = True
             self.close()
+
+    def _perguntar_duplicar(self, numeros):
+        caixa = QtWidgets.QMessageBox(self)
+        caixa.setIcon(QtWidgets.QMessageBox.Question)
+        caixa.setWindowTitle('Pedido enviado')
+        caixa.setText(f"Pedido {', '.join(numeros)} enviado ao WMC.\n\n"
+                      'Quer DUPLICAR este pedido para outro cliente?\n'
+                      'Os mesmos produtos voltam para a tela; você escolhe o cliente, '
+                      'ajusta as quantidades e confere de novo.')
+        b_dup = caixa.addButton('📋 Duplicar para outro cliente', QtWidgets.QMessageBox.AcceptRole)
+        b_fim = caixa.addButton('Fechar o pedido', QtWidgets.QMessageBox.RejectRole)
+        caixa.setDefaultButton(b_fim)
+        caixa.exec()
+        return caixa.clickedButton() is b_dup
+
+    def _duplicar(self, numeros):
+        """Mesma tela, mesmos produtos e quantidades; cliente, vendedor e OC em branco.
+        O pedido enviado já está no WMC: nada é reenviado até conferir e enviar de novo."""
+        self._enviado = False
+        self._orc_numero = None
+        self.ed_oc.clear()
+        # vendedor volta a vir do cadastro do novo cliente (se a pessoa só tem 1 vendedor, fica ele)
+        if self.cb_vendedor.count() > 2:
+            self.cb_vendedor.setCurrentIndex(0)
+        self.ed_cliente.clear()
+        self._assinatura_salva = None
+        base = self.windowTitle().split(' — cópia', 1)[0]
+        self.setWindowTitle(f"{base} — cópia do pedido {', '.join(numeros)}")
+        self._reavaliar()
+        self.statusBar().showMessage(
+            f"📋 Duplicado do pedido {', '.join(numeros)}: escolha o cliente (F3) e ajuste as quantidades "
+            '(clique na quantidade e digite). O preço é refeito pela lista do novo cliente.', 0)
+        self.ed_cliente.setFocus()
 
     def _conferir_atual(self):
         if self.modo_varios:
@@ -892,6 +1021,13 @@ class Janela(QtWidgets.QMainWindow):
         empresa_topo = self.cb_empresa.currentData()
         vend_topo = self.cb_vendedor.currentData()
         uf = self.uf_cliente
+        self.tab.blockSignals(True)   # redesenhar não conta como "quantidade editada"
+        try:
+            self._reavaliar_tabela(empresa_topo, vend_topo, uf)
+        finally:
+            self.tab.blockSignals(False)
+
+    def _reavaliar_tabela(self, empresa_topo, vend_topo, uf):
         self.tab.setRowCount(len(self.itens))
         avisos = []
         por_empresa = {}
@@ -947,6 +1083,10 @@ class Janela(QtWidgets.QMainWindow):
                 fmt_qtde(it['qtde']), preco_txt, it.get('lista_txt', ''), real(total), emp_txt]
         for c, val in enumerate(vals):
             cel = QtWidgets.QTableWidgetItem(val)
+            if c != 3:
+                cel.setFlags(cel.flags() & ~QtCore.Qt.ItemIsEditable)
+            else:
+                cel.setToolTip('Clique e digite a nova quantidade')
             if divergente:
                 cel.setBackground(QtGui.QColor(AMARELO))
             if c in (3, 4, 6):
@@ -1127,8 +1267,7 @@ class DialogConferencia(QtWidgets.QDialog):
             self.tudo_enviado = True
             QtWidgets.QMessageBox.information(
                 self, 'Resultado do envio',
-                f'{len(res_ok)} pedido(s) enviado(s) ao WMC.\n\n{texto}\n\n'
-                'A tela do pedido vai fechar para não enviar de novo sem querer.')
+                f'{len(res_ok)} pedido(s) enviado(s) ao WMC.\n\n{texto}')
             self.accept()
             return
         QtWidgets.QMessageBox.warning(self, 'Resultado do envio',
@@ -2059,7 +2198,7 @@ class TelaMenu(QtWidgets.QMainWindow):
             if r != QtWidgets.QMessageBox.Yes:
                 return
             if atualizador.aplicar_pendente():
-                QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+                fechar_tudo()
             else:
                 QtWidgets.QMessageBox.warning(self, 'Atualizar', 'Não consegui trocar agora. Feche e abra o programa.')
             return
@@ -2108,7 +2247,7 @@ class TelaMenu(QtWidgets.QMainWindow):
         if motivo:
             self._t_controle.stop()
             aviso_bloqueio(motivo, self)
-            QtWidgets.QApplication.closeAllWindows(); QtWidgets.QApplication.quit()
+            fechar_tudo()
 
     def _trocar_senha(self, convite=False):
         DialogTrocarSenha(self.acessos, self.perfil.usuario, convite, self).exec()
