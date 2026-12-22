@@ -754,6 +754,21 @@ class Janela(QtWidgets.QMainWindow):
                else f"<b style='color:#b91c1c'>⛔ {dec.get('motivo')}</b>"))
         self.previa.setVisible(True)
 
+    def _vendedor_final(self, prod):
+        """Código do vendedor com que o item vai sair: o da mesma pessoa na empresa do item
+        (ex. 151 matriz -> 154 filial RS). Mesma conta do Montador."""
+        vend = self.cb_vendedor.currentData()
+        if not vend:
+            return vend
+        emp = self.cb_empresa.currentData()
+        if emp not in (1, 4):   # Cable Box / CB Freedom forçam a empresa; no resto a regra decide por item
+            emp = self.regras.empresa(self.uf_cliente, ncm=prod.get('COD_NCM'), codgrupo=prod.get('CODGRUPO'),
+                                      codfamilia=prod.get('CODFAMILIA'), codclasse=prod.get('CODCLASSFISCAL'),
+                                      contribuinte=self._contribuinte())['empresa']
+        if emp is None:
+            return vend
+        return self.cat.vendedor_na_empresa(vend, emp, self.uf_cliente) or vend
+
     def _add_item(self):
         cod = self._codigo(self.ed_prod.text())
         if not cod:
@@ -767,7 +782,8 @@ class Janela(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, 'Quantidade', 'Digite a quantidade.')
             self.ed_qtde.setFocus(); return
         # regra de bloqueio do ERP (igual ao WMC): não deixa nem entrar no pedido
-        b = self.cat.bloqueio(cod, self._codigo(self.ed_cliente.text()), self.cb_vendedor.currentData(),
+        # com o vendedor FINAL do item (o da empresa por onde ele sai), igual ao envio
+        b = self.cat.bloqueio(cod, self._codigo(self.ed_cliente.text()), self._vendedor_final(prod),
                               self.cb_tipo.currentData() or 'V')
         if b:
             QtWidgets.QMessageBox.warning(
