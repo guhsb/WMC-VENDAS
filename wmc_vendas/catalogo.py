@@ -252,6 +252,21 @@ def gerar_cache():
     except Exception as e:
         print('visitas falhou:', e)
 
+    # pedidos de hoje ainda não faturados (inclui os do celular): pergunta "deseja agrupar?"
+    try:
+        dia = {'pedidos': []}
+        for r in _consultar("""select NROPEDIDO, CODCLIENTE, CODVENDEDOR, CODEMPRESA, TIPO, DATAHORA, CHAVEANDROID, DATA
+                from PEDIDOS where DATA=current_date and SITUACAO in (1, 2)"""):
+            chave = str(r.get('CHAVEANDROID') or '').split('-')
+            dia['pedidos'].append({
+                'quando': str(r.get('DATAHORA') or r['DATA'])[:19],
+                'nro': r['NROPEDIDO'], 'cli': r['CODCLIENTE'], 'vend': r['CODVENDEDOR'], 'emp': r['CODEMPRESA'],
+                'tipo': (r.get('TIPO') or 'V').strip(), 'hora': str(r.get('DATAHORA') or '')[11:16],
+                'id': int(chave[1]) if len(chave) == 2 and chave[1].isdigit() and chave[0] == str(r['CODVENDEDOR']) else None})
+        _dump('pedidos_dia.json', dia)
+    except Exception as e:
+        print('pedidos do dia falhou:', e)
+
     # regras fiscais do ERP (ICMS-ST / FCP-ST estimado no pedido)
     from .fiscal import gerar as gerar_fiscal
     _dump('fiscal.json', gerar_fiscal(_consultar))
@@ -288,6 +303,7 @@ class Catalogo:
         self.promocoes = self._ler('promocoes.json', obrigatorio=False) or {'nomes': {}, 'prods': {}, 'eleg': {}}
         self.cli_vendedores = self._ler('cli_vendedores.json', obrigatorio=False) or {}   # {cliente: [vends]}
         self.visitas = self._ler('visitas.json', obrigatorio=False) or {}   # {cliente: {vend: 'aaaa-mm-dd'}}
+        self.pedidos_dia = self._ler('pedidos_dia.json', obrigatorio=False) or {}   # {'pedidos': [...]}
         from .fiscal import Fiscal
         self.fiscal = Fiscal(self._ler('fiscal.json', obrigatorio=False))
         self._indexar_vendedores()

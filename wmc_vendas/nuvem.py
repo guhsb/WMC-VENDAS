@@ -104,9 +104,9 @@ def _req(metodo, url, **kw):
     return r
 
 
-def ler(caminho):
+def ler(caminho, timeout=60):
     """(bytes decifrados, sha) do arquivo do repositório; (None, None) se não existe."""
-    r = _req('GET', f'{API}/repos/{_repo()}/contents/{caminho}', headers=_h())
+    r = _req('GET', f'{API}/repos/{_repo()}/contents/{caminho}', headers=_h(), timeout=timeout)
     if r.status_code == 404:
         return None, None
     if r.status_code != 200:

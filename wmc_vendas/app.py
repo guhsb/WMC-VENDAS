@@ -17,6 +17,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .acessos import Acessos
 from .catalogo import Catalogo, exige_oc, nome_base
+from . import agrupar as agrupar_mod
+from .agrupar import PORTADOR_DO_TIPO, nome_tipo
 from .colunas import EMPRESAS, EMPRESAS_AUTO, FRETE, MATRIZ, TIPOS
 from .montar import Montador
 from . import controle
@@ -201,6 +203,8 @@ class Janela(QtWidgets.QMainWindow):
         self.itens = []
         self.modo_varios = bool(varios) and modo == 'pedido'
         self.varios = {}   # vários pedidos: {cliente: (vendedor, oc)}
+        self.junto = []    # pedidos/bonificações/comodatos já montados que vão JUNTO com o da tela
+        self._resp_agrupar = {}   # respostas de 'deseja agrupar?' (não perguntar de novo)
         titulo = 'Orçamento' if modo == 'orcamento' else ('Vários pedidos' if self.modo_varios else 'Pedidos')
         self.setWindowTitle(f'WMC Vendas — {titulo} (Freedom)')
         tela = QtGui.QGuiApplication.primaryScreen().availableGeometry()
@@ -228,6 +232,7 @@ class Janela(QtWidgets.QMainWindow):
         raiz = QtWidgets.QVBoxLayout(miolo); raiz.setContentsMargins(16, 16, 16, 8); raiz.setSpacing(12)
         raiz.addWidget(self._faixa())
         raiz.addWidget(self._faixa_varios())
+        raiz.addWidget(self._faixa_junto())
         raiz.addWidget(self._cabecalho())
         raiz.addWidget(self._mais_opcoes())
         raiz.addWidget(self._bloco_itens(), 1)
@@ -239,6 +244,112 @@ class Janela(QtWidgets.QMainWindow):
         lb = QtWidgets.QVBoxLayout(baixo); lb.setContentsMargins(16, 4, 16, 12)
         lb.addWidget(self._totais())
         externo.addWidget(baixo)
+
+    # --------------------------------------------------------- pedidos que vão juntos
+    def _faixa_junto(self):
+        """Faixa azul: o que já está guardado para ir junto com o pedido da tela."""
+        w = QtWidgets.QFrame(); w.setStyleSheet('QFrame{background:#eaf2ff;border:1px solid #8db4f0;border-radius:8px}')
+        h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(12, 8, 12, 8)
+        self.lbl_junto = QtWidgets.QLabel(''); self.lbl_junto.setWordWrap(True)
+        self.lbl_junto.setStyleSheet('border:0;font-weight:600;color:#1d3f77')
+        b = QtWidgets.QPushButton('↩ Voltar ao anterior'); b.setObjectName('sec')
+        b.setToolTip('Traz de volta para a tela o último pedido guardado')
+        b.clicked.connect(self._voltar_junto)
+        h.addWidget(self.lbl_junto, 1); h.addWidget(b)
+        self.box_junto = w; w.setVisible(False)
+        return w
+
+    def _mostrar_junto(self):
+        linhas = [f"• {nome_tipo(b['tipo'])}: {len(b['itens'])} produto(s), "
+                  f"{real(sum(i['qtde'] * i['preco'] for i in b['itens']))}" for b in self.junto]
+        self.lbl_junto.setText('🔗 Já guardado para ir junto (ainda NÃO enviado):<br>' + '<br>'.join(linhas)
+                               + f'<br>Agora na tela: <b>{self.cb_tipo.currentText()}</b>')
+        self.box_junto.setVisible(bool(self.junto))
+        self.ed_cliente.setEnabled(not self.junto)   # tudo que vai junto é do mesmo cliente
+
+    def _perguntar_junto(self):
+        """Antes de enviar -> 'V'/'B'/'C' (montar mais um), '' (pode conferir e enviar) ou None (voltar)."""
+        caixa = QtWidgets.QMessageBox(self)
+        caixa.setIcon(QtWidgets.QMessageBox.Question)
+        caixa.setWindowTitle('Vai mais alguma coisa junto?')
+        caixa.setText('Quer lançar mais um pedido, bonificação ou comodato para este cliente?\n\n'
+                      'O que você já montou fica guardado, e no final vai tudo junto para o WMC, já agrupado.')
+        b_nao = caixa.addButton('Não, conferir e enviar', QtWidgets.QMessageBox.AcceptRole)
+        opcoes = {caixa.addButton(f'+ {txt}', QtWidgets.QMessageBox.ActionRole): t
+                  for t, txt in (('V', 'Pedido'), ('B', 'Bonificação'), ('C', 'Comodato'))}
+        b_volta = caixa.addButton('Voltar', QtWidgets.QMessageBox.RejectRole)
+        caixa.setDefaultButton(b_nao); caixa.setEscapeButton(b_volta)
+        caixa.exec()
+        clic = caixa.clickedButton()
+        if clic is b_nao:
+            return ''
+        return next((t for b, t in opcoes.items() if b is clic), None)
+
+    def _guardar_junto(self, cod, tipo):
+        """Guarda o pedido da tela e deixa a tela pronta para o próximo do mesmo cliente."""
+        bruto = self._pedido_bruto(cod, '')
+        bruto['_itens_tela'] = self.itens
+        self.junto.append(bruto)
+        self.itens = []
+        self._por_dado(self.cb_tipo, tipo)
+        self._por_dado(self.cb_portador, PORTADOR_DO_TIPO.get(tipo, PADRAO_PORTADOR))
+        self.ed_obs.clear(); self.sp_desc.setValue(0)
+        self._reavaliar(); self._mostrar_junto()
+        self.ed_prod.setFocus()
+
+    def _voltar_junto(self):
+        if not self.junto:
+            return
+        if self.itens and QtWidgets.QMessageBox.question(
+                self, 'Voltar ao anterior', f'Os {len(self.itens)} produto(s) que estão na tela agora serão descartados.\n'
+                'Quer voltar ao anterior mesmo assim?') != QtWidgets.QMessageBox.Yes:
+            return
+        bruto = self.junto.pop()
+        self.carregar(bruto)
+        self.itens = bruto['_itens_tela']
+        self._reavaliar(); self._mostrar_junto()
+
+    def _agrupar_do_dia(self, pedidos):
+        """Cliente que já teve pedido HOJE (qualquer PC ou celular): avisa e pergunta se agrupa."""
+        ok = [p for p in pedidos if not p['erros']]
+        if not ok:
+            return
+        from .envio import Enviador
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            env = Enviador(self.cat, timeout=8)
+            achados = agrupar_mod.de_hoje({p['cliente'] for p in ok}, self.cat,
+                                          existe=lambda i, v: env.numero_oficial(i, v) is not None)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        novos = {}
+        for c, lista in achados.items():
+            chave = (c, tuple(str(x['nro']) for x in lista))
+            if chave not in self._resp_agrupar:
+                novos[chave] = lista
+        if novos:
+            nomes = {str(p['cliente']): p['cliente_nome'] for p in ok}
+            linhas = []
+            for (c, _), lista in list(novos.items())[:12]:
+                linhas.append(f'{c} — {nomes.get(c, "")}')
+                linhas += [f'     • {agrupar_mod.descrever(x)}' for x in lista[:6]]
+            if len(novos) > 12:
+                linhas.append(f'… e mais {len(novos) - 12} cliente(s)')
+            caixa = QtWidgets.QMessageBox(self)
+            caixa.setIcon(QtWidgets.QMessageBox.Question)
+            caixa.setWindowTitle('Já teve pedido hoje')
+            caixa.setText(('Este cliente já teve pedido hoje:' if len(novos) == 1 else 'Estes clientes já tiveram pedido hoje:')
+                          + '\n\n' + '\n'.join(linhas) + '\n\nDeseja agrupar?')
+            b_sim = caixa.addButton('🔗 Sim, agrupar', QtWidgets.QMessageBox.AcceptRole)
+            b_nao = caixa.addButton('Não agrupar', QtWidgets.QMessageBox.RejectRole)
+            caixa.setDefaultButton(b_sim); caixa.setEscapeButton(b_nao)
+            caixa.exec()
+            for chave in novos:
+                self._resp_agrupar[chave] = caixa.clickedButton() is b_sim
+        for p in ok:
+            lista = achados.get(str(p['cliente'])) or []
+            if lista and self._resp_agrupar.get((str(p['cliente']), tuple(str(x['nro']) for x in lista))):
+                p['agrupar_com'] = lista
 
     def _faixa_varios(self):
         """Faixa do modo 'vários pedidos': quantos clientes e botão para trocar."""
@@ -375,6 +486,13 @@ class Janela(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev):
         """Fechando com itens que não foram enviados nem guardados: oferece guardar como orçamento."""
+        if self.junto and not FECHANDO_TUDO and not getattr(self, '_enviado', False):
+            if QtWidgets.QMessageBox.question(
+                    self, 'Sair sem enviar?', f'Há {len(self.junto)} pedido(s) guardado(s) para ir junto que ainda NÃO '
+                    'foram enviados e serão perdidos.\n\nQuer sair mesmo assim?',
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                return ev.ignore()
         if (FECHANDO_TUDO or getattr(self, '_enviado', False) or not self.itens
                 or self.modo_varios
                 or getattr(self, '_assinatura_salva', None) == self._assinatura()):
@@ -937,6 +1055,8 @@ class Janela(QtWidgets.QMainWindow):
         if not pedidos_montados:
             QtWidgets.QMessageBox.information(self, 'Conferir', 'Não há nada para conferir.')
             return
+        if self.modo == 'pedido':
+            self._agrupar_do_dia(pedidos_montados)
         dlg = DialogConferencia(pedidos_montados, self, catalogo=self.cat,
                                 pode_enviar=(self.modo == 'pedido'))
         dlg.exec()
@@ -950,11 +1070,26 @@ class Janela(QtWidgets.QMainWindow):
         # enviou tudo: oferece DUPLICAR (igual ao WMC); senão fecha para não mandar de novo sem querer
         if self.modo == 'pedido' and dlg.tudo_enviado:
             numeros = [str(p['enviado']) for p in pedidos_montados if p.get('enviado')]
-            if not self.modo_varios and self._perguntar_duplicar(numeros):
+            if not self.modo_varios and not self.junto and self._perguntar_duplicar(numeros):
                 self._duplicar(numeros)
                 return
             self._enviado = True
             self.close()
+        elif self.junto:
+            self._tirar_enviados(pedidos_montados)
+
+    def _tirar_enviados(self, montados):
+        """Envio pela metade: o que já entrou no WMC sai da tela/guardados, para nunca ir duas vezes."""
+        def entrou(origem):
+            ps = [p for p in montados if p['origem'] == origem]
+            return bool(ps) and all(p.get('enviado') for p in ps)
+        if not any(p.get('enviado') for p in montados):
+            return
+        tela_foi = entrou('Agora na tela')
+        self.junto = [b for n, b in enumerate(self.junto, 1) if not entrou(f'Guardado {n}')]
+        if tela_foi:
+            self.itens = []
+        self._reavaliar(); self._mostrar_junto()
 
     def _perguntar_duplicar(self, numeros):
         caixa = QtWidgets.QMessageBox(self)
@@ -999,11 +1134,19 @@ class Janela(QtWidgets.QMainWindow):
         if self.cb_vendedor.currentData() is None:
             QtWidgets.QMessageBox.warning(self, 'Conferir', 'Escolha o vendedor primeiro.')
             return
-        if not self.itens:
+        if not self.itens and not self.junto:
             QtWidgets.QMessageBox.warning(self, 'Conferir', 'Adicione pelo menos um item.')
             return
-        brutos = [self._pedido_bruto(cod, f'Pedido de {cod}')]
-        self._conferir(self.montador.montar(brutos))
+        atual = [self._pedido_bruto(cod, 'Agora na tela' if self.junto else f'Pedido de {cod}')] if self.itens else []
+        # antes de enviar: vai mais um pedido/bonificação/comodato junto? (com erro, mostra o erro primeiro)
+        if atual and self.modo == 'pedido' and not any(p['erros'] for p in self.montador.montar(atual)):
+            mais = self._perguntar_junto()
+            if mais is None:
+                return
+            if mais:
+                return self._guardar_junto(cod, mais)
+        guardados = [{**b, 'origem': f'Guardado {n}'} for n, b in enumerate(self.junto, 1)]
+        self._conferir(self.montador.montar(guardados + atual))
 
     def _importar_excel(self):
         arq, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -1172,6 +1315,8 @@ class DialogConferencia(QtWidgets.QDialog):
         super().__init__(pai)
         self.pedidos = pedidos
         self.cat = catalogo
+        self.perfil = getattr(pai, 'perfil', None)
+        self.agrupa = pode_enviar      # orçamento não agrupa
         self.tudo_enviado = False
         self.setWindowTitle('Conferência dos pedidos')
         self.resize(820, 720)
@@ -1254,7 +1399,10 @@ class DialogConferencia(QtWidgets.QDialog):
             caixa.setDefaultButton(QtWidgets.QMessageBox.No)
             if caixa.exec() != QtWidgets.QMessageBox.Yes:
                 return
-        env = Enviador(self.cat)
+        # vendedor lançando os próprios pedidos não precisa do 'Lançado por' na observação
+        env = Enviador(self.cat, lancado_por=self.perfil.nome if self.perfil else '',
+                       na_obs=bool(self.perfil and self.perfil.tipo != 'proprio'))
+        do_dia = []
         prog = QtWidgets.QProgressDialog('Enviando pedidos…', None, 0, len(pend), self)
         prog.setWindowTitle('Enviando'); prog.setMinimumDuration(0); prog.setValue(0)
         res_ok, res_erro = [], []
@@ -1262,8 +1410,14 @@ class DialogConferencia(QtWidgets.QDialog):
             prog.setLabelText(f"Enviando {n} de {len(pend)} — cliente {p['cliente']} ({p['empresa_nome']})")
             QtWidgets.QApplication.processEvents()
             try:
+                p['agrupar_txt'] = agrupar_mod.texto(p, self.pedidos)
                 r = env.enviar(p)
                 p['enviado'] = r['nropedido'] or f"{r['vendedor']}-{r['id']}"
+                if r['nropedido']:
+                    do_dia.append({'nro': r['nropedido'], 'cli': p['cliente'], 'vend': r['vendedor'], 'id': r['id'],
+                                   'emp': p['empresa'], 'tipo': p.get('tipo') or 'V',
+                                   'hora': QtCore.QTime.currentTime().toString('HH:mm'),
+                                   'quem': self.perfil.nome if self.perfil else ''})
                 res_ok.append(f"✓ Cliente {p['cliente']} · {p['empresa_nome']} · {real(p['total'])} → pedido {p['enviado']}"
                               + (' (já tinha entrado na tentativa anterior — não foi enviado de novo)'
                                  if r.get('ja_tinha_entrado') else ''))
@@ -1273,6 +1427,7 @@ class DialogConferencia(QtWidgets.QDialog):
                 res_erro.append(f"✗ Cliente {p['cliente']} · {p['empresa_nome']}: falha de comunicação ({e})")
             prog.setValue(n)
         prog.close()
+        agrupar_mod.registrar(do_dia)   # os outros PCs passam a ver que este cliente já teve pedido hoje
         if self.b_enviar is not None:
             faltam = [p for p in self.pedidos if not p['erros'] and not p.get('enviado')]
             self.b_enviar.setText(f'📤 Reenviar os que falharam ({len(faltam)})' if faltam else '✓ Enviados')
@@ -1299,7 +1454,7 @@ class DialogConferencia(QtWidgets.QDialog):
                 else ('<span style="color:#b4235c">⎇ dividido</span>' if p['dividido']
                       else '<span style="color:#067a54">✓ ok</span>'))
         c.addWidget(QtWidgets.QLabel(f"<b style='color:{ROSA}'>#{i}</b> &nbsp;<span style='color:#7b879e'>"
-                                     f"{p['origem']}</span> &nbsp; {selo}"))
+                                     f"{p['origem']}</span> &nbsp; <b>{nome_tipo(p.get('tipo'))}</b> &nbsp; {selo}"))
         c.addWidget(QtWidgets.QLabel(
             f"Cliente <b>{p['cliente']}</b> {p['cliente_nome']} "
             f"{('· CNPJ ' + p['cliente_cnpj'] + ' ') if p.get('cliente_cnpj') else ''}"
@@ -1331,6 +1486,11 @@ class DialogConferencia(QtWidgets.QDialog):
                 av.setStyleSheet('color:#9a5a06;font-size:12px;padding-left:14px')
                 av.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Minimum)
                 c.addWidget(av)
+        junta = agrupar_mod.texto(p, self.pedidos, previa=True) if self.agrupa else ''
+        if junta:
+            jl = QtWidgets.QLabel(f'🔗 {junta}'); jl.setWordWrap(True)
+            jl.setStyleSheet('background:#eaf2ff;border:1px solid #8db4f0;border-radius:8px;padding:5px 9px;color:#1d3f77;font-size:12px')
+            c.addWidget(jl)
         for a in p['avisos']:
             al = QtWidgets.QLabel(f'⚠ {a}'); al.setWordWrap(True)
             al.setStyleSheet('background:#FFF6E0;border:1px solid #E3B341;border-radius:8px;padding:5px 9px;color:#8a6400;font-size:12px')

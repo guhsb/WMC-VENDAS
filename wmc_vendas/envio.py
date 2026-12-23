@@ -47,8 +47,12 @@ def serial_valido(s):
 
 
 class Enviador:
-    def __init__(self, catalogo, url=URL, timeout=90):
+    def __init__(self, catalogo, url=URL, timeout=90, lancado_por='', na_obs=True):
         self.cat = catalogo
+        # quem está usando o programa (login) -> PEDIDOS.REQUISITANTE (80 letras); o vendedor não muda
+        self.lancado_por = ' '.join(str(lancado_por or '').upper().split())[:80]
+        # o WMC não mostra o requisitante na tela -> vai também no fim da observação
+        self.na_obs = na_obs
         self.url = url
         self.timeout = timeout
         self.s = requests.Session()
@@ -141,6 +145,10 @@ class Enviador:
         json.dump(ids, open(arq, 'w', encoding='utf-8'))
 
     # ------------------------------------------------------------ pacote
+    def _obs(self, obs, agrupar=''):
+        quem = f'Lançado por: {self.lancado_por}' if self.lancado_por and self.na_obs else ''
+        return ' | '.join(x for x in (str(obs or '').strip(), agrupar or '', quem) if x)
+
     def montar_pacote(self, p, id_local, agora=None):
         """Pedido montado (montar.py) -> lista JSON igual à do celular."""
         agora = agora or datetime.now()
@@ -164,14 +172,14 @@ class Enviador:
             'codcpagto': int(p['cpagto']) if p.get('cpagto') not in (None, '') else 0,
             'valprods': valprods, 'percdesconto': pct, 'valdesconto': valdesc,
             'valtotal': round(valprods - valdesc + st_tot + fcp_tot, 2), 'tipo': p.get('tipo') or 'V',
-            'obs': p.get('obs') or '', 'valipi': 0, 'status': 'E',
+            'obs': self._obs(p.get('obs'), p.get('agrupar_txt')), 'valipi': 0, 'status': 'E',
             'datahora': agora.strftime('%Y-%m-%d %H:%M'), 'horaped': agora.strftime('%H:%M'),
             'codvendedor': vend,
             'codportador': int(p['portador']) if p.get('portador') not in (None, '') else 2,  # padrão BOLETO
             'rendimento': 1 if p.get('rendimento', 1) else 0,
             'chavefsda': '', 'freteporconta': 0 if frete in (None, '', -1) else int(frete),  # padrão 0 = Emitente
             'valflexpedido': 0, 'visitarota': 'F', 'valicmssubst': st_tot, 'nrodocumento': 0, 'nroserie': 0,
-            'oc': p.get('oc') or '', 'comprador': '', 'requisitante': '',
+            'oc': p.get('oc') or '', 'comprador': '', 'requisitante': self.lancado_por,
             'codempresa': int(p['empresa']) if p.get('empresa') else 0,
             'sittroca': 'A', 'percdevol': 0, 'valtroca': 0, 'tipodoc': '', 'dados_nfce': 'T',
             'lancou_imp_ped': 'F', 'valservico': 0, 'valorfrete': 0, 'padrao_pedido': 'P',
