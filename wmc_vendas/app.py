@@ -261,7 +261,8 @@ class Janela(QtWidgets.QMainWindow):
 
     def _mostrar_junto(self):
         linhas = [f"• {nome_tipo(b['tipo'])}: {len(b['itens'])} produto(s), "
-                  f"{real(sum(i['qtde'] * i['preco'] for i in b['itens']))}" for b in self.junto]
+                  f"{real(sum(i['qtde'] * i['preco'] for i in b['itens']))}"
+                  + (f" · para {len(b['_varios'])} cliente(s)" if b.get('_varios') else '') for b in self.junto]
         self.lbl_junto.setText('🔗 Já guardado para ir junto (ainda NÃO enviado):<br>' + '<br>'.join(linhas)
                                + f'<br>Agora na tela: <b>{self.cb_tipo.currentText()}</b>')
         self.box_junto.setVisible(bool(self.junto))
@@ -272,7 +273,8 @@ class Janela(QtWidgets.QMainWindow):
         caixa = QtWidgets.QMessageBox(self)
         caixa.setIcon(QtWidgets.QMessageBox.Question)
         caixa.setWindowTitle('Vai mais alguma coisa junto?')
-        caixa.setText('Quer lançar mais um pedido, bonificação ou comodato para este cliente?\n\n'
+        quem = f'estes {len(self.varios)} clientes' if self.modo_varios else 'este cliente'
+        caixa.setText(f'Quer lançar mais um pedido, bonificação ou comodato para {quem}?\n\n'
                       'O que você já montou fica guardado, e no final vai tudo junto para o WMC, já agrupado.')
         b_nao = caixa.addButton('Não, conferir e enviar', QtWidgets.QMessageBox.AcceptRole)
         opcoes = {caixa.addButton(f'+ {txt}', QtWidgets.QMessageBox.ActionRole): t
@@ -289,6 +291,8 @@ class Janela(QtWidgets.QMainWindow):
         """Guarda o pedido da tela e deixa a tela pronta para o próximo do mesmo cliente."""
         bruto = self._pedido_bruto(cod, '')
         bruto['_itens_tela'] = self.itens
+        if self.modo_varios:
+            bruto['_varios'] = dict(self.varios)
         self.junto.append(bruto)
         self.itens = []
         self._por_dado(self.cb_tipo, tipo)
@@ -307,6 +311,8 @@ class Janela(QtWidgets.QMainWindow):
         bruto = self.junto.pop()
         self.carregar(bruto)
         self.itens = bruto['_itens_tela']
+        if bruto.get('_varios'):
+            self.varios = bruto['_varios']; self._rotulo_varios()
         self._reavaliar(); self._mostrar_junto()
 
     def _agrupar_do_dia(self, pedidos):
@@ -369,6 +375,14 @@ class Janela(QtWidgets.QMainWindow):
             return False
         self.varios = dlg.dados()
         self.modo_varios = True; self.box_varios.setVisible(True)
+        self._rotulo_varios()
+        return True
+
+    def _rotulo_varios(self):
+        """Faixa amarela e botão com o nº de clientes; o cliente da tela é sempre um dos marcados."""
+        if not self.varios:
+            self.lbl_varios.setText('👥 Vários pedidos: nenhum cliente marcado para o que está na tela.')
+            return
         n = len(self.varios)
         com_oc = sum(1 for _v, oc in self.varios.values() if oc)
         self.lbl_varios.setText(
@@ -380,19 +394,38 @@ class Janela(QtWidgets.QMainWindow):
         if not ref or ref not in self.varios:
             c = next(iter(self.varios)); cli = self.cat.cliente(c) or {}
             self.ed_cliente.setText(f"{c} — {cli.get('NOME')}")
-        return True
 
     def _conferir_varios(self):
-        if not self.itens:
+        if not self.itens and not self.junto:
             QtWidgets.QMessageBox.warning(self, 'Vários pedidos', 'Adicione pelo menos um item.'); return
-        if not self.varios and not self._escolher_varios():
+        if self.itens and not self.varios and not self._escolher_varios():
             return
-        brutos = []
-        for c, (vend, oc) in self.varios.items():
-            b = self._pedido_bruto(c, f'Vários pedidos · {c}')
-            b['vendedor'], b['oc'] = vend, oc
-            brutos.append(b)
-        self._conferir(self.montador.montar(brutos))
+        atual = {}
+        if self.itens:
+            nome = 'Agora na tela' if self.junto else 'Vários pedidos'
+            for c, (vend, oc) in self.varios.items():
+                atual[c] = {**self._pedido_bruto(c, f'{nome} · {c}'), 'vendedor': vend, 'oc': oc}
+        # vai mais um pedido/bonificação/comodato para os mesmos clientes? (só se algum já está certo)
+        if any(not p['erros'] for p in self.montador.montar(list(atual.values()))):
+            mais = self._perguntar_junto()
+            if mais is None:
+                return
+            if mais:
+                todos = {}
+                for d in [b['_varios'] for b in self.junto] + [self.varios]:
+                    todos.update(d)
+                dlg = DialogQuemRecebe(self.cat, todos, nome_tipo(mais), self)
+                if dlg.exec() != QtWidgets.QDialog.Accepted:
+                    return
+                self._guardar_junto(self._codigo(self.ed_cliente.text()), mais)
+                self.varios = dlg.dados()
+                self._rotulo_varios(); self._mostrar_junto()
+                return
+        # um cliente de cada vez, com tudo dele em sequência (o seguinte já cita o número do anterior)
+        rodadas = [{c: {**b, 'origem': f'Guardado {n} · {c}', 'cliente': c, 'vendedor': vend, 'oc': oc}
+                    for c, (vend, oc) in b['_varios'].items()} for n, b in enumerate(self.junto, 1)] + [atual]
+        clientes = dict.fromkeys(c for r in rodadas for c in r)
+        self._conferir(self.montador.montar([r[c] for c in clientes for r in rodadas if c in r]))
 
     def _acoes(self):
         w = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(10)
@@ -1075,7 +1108,7 @@ class Janela(QtWidgets.QMainWindow):
                 return
             self._enviado = True
             self.close()
-        elif self.junto:
+        elif self.junto or self.modo_varios:
             self._tirar_enviados(pedidos_montados)
 
     def _tirar_enviados(self, montados):
@@ -1084,6 +1117,16 @@ class Janela(QtWidgets.QMainWindow):
             ps = [p for p in montados if p['origem'] == origem]
             return bool(ps) and all(p.get('enviado') for p in ps)
         if not any(p.get('enviado') for p in montados):
+            return
+        if self.modo_varios:
+            nome = 'Agora na tela' if self.junto else 'Vários pedidos'
+            self.varios = {c: x for c, x in self.varios.items() if not entrou(f'{nome} · {c}')}
+            for n, b in enumerate(self.junto, 1):
+                b['_varios'] = {c: x for c, x in b['_varios'].items() if not entrou(f'Guardado {n} · {c}')}
+            self.junto = [b for b in self.junto if b['_varios']]
+            if not self.varios:
+                self.itens = []
+            self._rotulo_varios(); self._reavaliar(); self._mostrar_junto()
             return
         tela_foi = entrou('Agora na tela')
         self.junto = [b for n, b in enumerate(self.junto, 1) if not entrou(f'Guardado {n}')]
@@ -1148,7 +1191,17 @@ class Janela(QtWidgets.QMainWindow):
         guardados = [{**b, 'origem': f'Guardado {n}'} for n, b in enumerate(self.junto, 1)]
         self._conferir(self.montador.montar(guardados + atual))
 
+    def _tem_guardado(self):
+        """Com pedido guardado para ir junto, não muda de modo (ele se perderia)."""
+        if self.junto:
+            QtWidgets.QMessageBox.information(
+                self, 'Há pedido guardado', 'Já há pedido guardado para ir junto. Envie, ou clique em "Voltar ao anterior", '
+                'antes de usar esta opção.')
+        return bool(self.junto)
+
     def _importar_excel(self):
+        if self._tem_guardado():
+            return
         arq, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, 'Escolha o Excel de pedidos', os.path.join(BASE, 'modelo'),
             'Planilha Excel (*.xlsx);;Todos (*.*)')
@@ -1168,6 +1221,8 @@ class Janela(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, 'Modelo', 'Modelo não encontrado em modelo\\Modelo de Pedidos.xlsx')
 
     def _varios_clientes(self):
+        if not self.modo_varios and self._tem_guardado():
+            return
         if not self.itens:
             QtWidgets.QMessageBox.warning(self, 'Vários clientes',
                                           'Monte o pedido com os itens primeiro; depois escolha os clientes.')
@@ -1507,6 +1562,56 @@ class DialogConferencia(QtWidgets.QDialog):
         saida = os.path.join(tempfile.gettempdir(), 'conferencia_pedidos.html')
         gerar_conferencia(self.pedidos, saida, nome_arquivo='montado na janela')
         webbrowser.open('file:///' + saida.replace('\\', '/'))
+
+
+class DialogQuemRecebe(QtWidgets.QDialog):
+    """Vários pedidos: quais dos clientes já marcados recebem também o próximo (ex. a bonificação)."""
+    def __init__(self, catalogo, clientes, tipo, pai=None):
+        super().__init__(pai)
+        self._clientes = clientes; self._tipo = tipo
+        self.setWindowTitle(f'Quem recebe: {tipo}'); self.resize(620, 520); self.setStyleSheet(QSS)
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
+        t = QtWidgets.QLabel(f'<b>{tipo}</b> — desmarque os clientes que <b>não</b> vão receber. '
+                             'Vendedor e OC continuam os mesmos de cada cliente.')
+        t.setWordWrap(True); v.addWidget(t)
+        self.lista = QtWidgets.QListWidget(); self.lista.setAlternatingRowColors(True)
+        for c in clientes:
+            cli = catalogo.cliente(c) or {}
+            it = QtWidgets.QListWidgetItem(f"{c} — {cli.get('NOME') or ''}  ·  {cli.get('UF') or '?'}")
+            it.setFlags(QtCore.Qt.ItemIsEnabled)      # quem marca/desmarca é o clique na linha
+            it.setCheckState(QtCore.Qt.Checked); it.setData(QtCore.Qt.UserRole, c)
+            self.lista.addItem(it)
+        self.lista.itemClicked.connect(self._alternar); v.addWidget(self.lista, 1)
+        h = QtWidgets.QHBoxLayout()
+        for txt, est in (('Marcar todos', QtCore.Qt.Checked), ('Desmarcar todos', QtCore.Qt.Unchecked)):
+            b = QtWidgets.QPushButton(txt); b.setObjectName('sec')
+            b.clicked.connect(lambda _=False, e=est: self._todos(e)); h.addWidget(b)
+        h.addStretch()
+        b_c = QtWidgets.QPushButton('Cancelar'); b_c.setObjectName('sec'); b_c.clicked.connect(self.reject)
+        self.b_ok = QtWidgets.QPushButton(''); self.b_ok.clicked.connect(self.accept); self.b_ok.setDefault(True)
+        h.addWidget(b_c); h.addWidget(self.b_ok); v.addLayout(h)
+        self._contar()
+
+    def _itens(self):
+        return [self.lista.item(i) for i in range(self.lista.count())]
+
+    def _alternar(self, it):
+        it.setCheckState(QtCore.Qt.Unchecked if it.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
+        self._contar()
+
+    def _todos(self, estado):
+        for it in self._itens():
+            it.setCheckState(estado)
+        self._contar()
+
+    def _contar(self):
+        n = len(self.dados())
+        self.b_ok.setText(f'Continuar com {n} cliente(s)'); self.b_ok.setEnabled(n > 0)
+
+    def dados(self):
+        """{cliente: (vendedor, oc)} dos que continuam marcados."""
+        return {it.data(QtCore.Qt.UserRole): self._clientes[it.data(QtCore.Qt.UserRole)]
+                for it in self._itens() if it.checkState() == QtCore.Qt.Checked}
 
 
 class DialogVariosPedidos(QtWidgets.QDialog):
