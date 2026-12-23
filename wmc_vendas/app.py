@@ -76,6 +76,8 @@ QTableWidget::item {{ padding:4px; }}
 #previa {{ background:#f6f8fc; border:1px dashed #cdd6e4; border-radius:10px; }}
 #avisobox {{ background:{AMARELO}; border:1px solid {AMARELO_BORDA}; border-radius:12px; }}
 #avisobox QLabel {{ color:#8a6400; }}
+/* janelas abertas por cima da tela nova herdam o estilo dela: sem isto os campos incham e a janela passa da tela */
+QLineEdit, QComboBox, QDateEdit, QSpinBox, QDoubleSpinBox, QPushButton {{ min-height:20px; }}
 """
 
 
@@ -1627,15 +1629,16 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         self.cat = catalogo; self.perfil = perfil
         self.setWindowTitle('Vários pedidos — clientes, vendedor e OC')
         tela = QtGui.QGuiApplication.primaryScreen().availableGeometry()
-        self.resize(min(1180, tela.width() - 40), min(680, tela.height() - 60))
+        self.resize(min(1400, tela.width() - 40), min(760, tela.height() - 60))
         self.setStyleSheet(QSS)
         v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(16, 16, 16, 16); v.setSpacing(10)
-        v.addWidget(QtWidgets.QLabel(
+        ajuda = QtWidgets.QLabel(
             'Marque os clientes à esquerda. À direita confira o <b>vendedor</b> (vem do cadastro do cliente; '
             'em branco = escolha) e a <b>OC</b> — <b style="color:#b91c1c">vermelho</b> = OC obrigatória. '
             'Itens para filial vão automático para o mesmo vendedor na filial (ex. LUCAS → LUCAS SC). '
             '<b>Visita:</b> se o vendedor do cliente não esteve no cliente no período, ele fica em branco '
-            '(escolha o RESGATE ou o gestor).'))
+            '(escolha o RESGATE ou o gestor).')
+        ajuda.setWordWrap(True); v.addWidget(ajuda)     # sem quebrar linha a janela ficava maior que a tela
         corpo = QtWidgets.QHBoxLayout(); corpo.setSpacing(12)
 
         # ---- esquerda: buscar e marcar
@@ -1645,12 +1648,12 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         self.lista = QtWidgets.QListWidget(); self.lista.setAlternatingRowColors(True)
         self.lista.itemClicked.connect(self._alternar)
         self._todos = {}
-        for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (kv[1].get('NOME') or '')):
+        for c, cli in sorted(self.cat.clientes.items(), key=lambda kv: (not kv[1].get('NOME'), kv[1].get('NOME') or '')):
             if str(cli.get('SITUACAO') or 'A') == 'I':
                 continue
             rede = (cli.get('REDE') or '').strip()
             rede = '' if rede.upper() in ('', 'SEM REDE') else f'  ·  {rede}'
-            it = QtWidgets.QListWidgetItem(f"{c} — {cli.get('NOME')}  ·  {cli.get('UF') or '?'}{rede}{extra_cli(cli)}")
+            it = QtWidgets.QListWidgetItem(f"{c} — {cli.get('NOME') or '(sem nome no cadastro)'}  ·  {cli.get('UF') or '?'}{rede}{extra_cli(cli)}")
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
             it.setCheckState(QtCore.Qt.Unchecked)
             it.setData(QtCore.Qt.UserRole, c)
@@ -1670,21 +1673,23 @@ class DialogVariosPedidos(QtWidgets.QDialog):
         self.lbl_sel = QtWidgets.QLabel('0 clientes'); self.lbl_sel.setStyleSheet('font-weight:700')
         topo.addWidget(self.lbl_sel); topo.addSpacing(14)
         topo.addWidget(QtWidgets.QLabel('Visita nos últimos'))
-        self.sp_dias = QtWidgets.QSpinBox(); self.sp_dias.setRange(1, 180); self.sp_dias.setValue(dias_visita())
-        self.sp_dias.setSuffix(' dias'); self.sp_dias.setMinimumWidth(90)
+        from .tela_nova import Dias
+        self.sp_dias = Dias(dias_visita())
         self.sp_dias.setToolTip('Vendedor que não visitou o cliente nesse período perde a venda (fica em branco)')
-        self.sp_dias.valueChanged.connect(self._mudou_dias)
-        topo.addWidget(self.sp_dias); topo.addStretch()
+        self.sp_dias.editingFinished.connect(lambda: self._mudou_dias(self.sp_dias.value()))
+        topo.addWidget(self.sp_dias); topo.addWidget(QtWidgets.QLabel('dias')); topo.addStretch()
         topo.addWidget(QtWidgets.QLabel('Vendedor p/ os em branco:'))
         self.cb_vazios = QtWidgets.QComboBox(); popular_vendedores(self.cb_vazios, self.cat, perfil)
-        topo.addWidget(self.cb_vazios)
+        self.cb_vazios.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_vazios.setMinimumContentsLength(12)
+        topo.addWidget(self.cb_vazios, 1)
         b_ap = QtWidgets.QPushButton('Aplicar'); b_ap.setObjectName('sec'); b_ap.clicked.connect(self._aplicar_vazios)
         topo.addWidget(b_ap); dir_.addLayout(topo)
         self.tab = QtWidgets.QTableWidget(0, 5)
         self.tab.setHorizontalHeaderLabels(['Cliente', 'Vendedor', 'Visita', 'Nº OC', ''])
         hh = self.tab.horizontalHeader()
         hh.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
-        self.tab.setColumnWidth(1, 230); self.tab.setColumnWidth(2, 290); self.tab.setColumnWidth(3, 120)
+        self.tab.setColumnWidth(1, 200); self.tab.setColumnWidth(2, 215); self.tab.setColumnWidth(3, 110)
         self.tab.setWordWrap(False)
         self.tab.setColumnWidth(4, 44)
         self.tab.verticalHeader().setVisible(False)
