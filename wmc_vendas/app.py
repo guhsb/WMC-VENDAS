@@ -31,6 +31,7 @@ from .regras import Regras
 from .versao import VERSAO
 from .relatorio import gerar as gerar_conferencia
 
+TELA_NOVA = os.environ.get('WMC_TELA_NOVA') != '0'   # tela nova (menu_novo.py + tela_nova.py); WMC_TELA_NOVA=0 abre a antiga
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 MARINHO, ROSA, VERDE, LARANJA = '#0F1B3D', '#E0457F', '#0E9F6E', '#D97706'
@@ -136,15 +137,16 @@ def chip(texto, cor_fundo, cor_texto):
 
 
 def dias_visita():
-    """Quantos dias contam como 'visitou' (escolhido na tela; padrão 30). Guardado no PC."""
+    """Quantos dias contam como 'visitou' (escolhido na tela; padrão 60). Guardado no PC.
+    Chave nova (_60): quem tinha 30 guardado também passa para 60."""
     try:
-        return max(1, min(180, int(QtCore.QSettings('WMC Vendas', 'WMC Vendas').value('dias_visita', 30))))
+        return max(1, min(180, int(QtCore.QSettings('WMC Vendas', 'WMC Vendas').value('dias_visita_60', 60))))
     except (TypeError, ValueError):
-        return 30
+        return 60
 
 
 def salvar_dias_visita(n):
-    QtCore.QSettings('WMC Vendas', 'WMC Vendas').setValue('dias_visita', int(n))
+    QtCore.QSettings('WMC Vendas', 'WMC Vendas').setValue('dias_visita_60', int(n))
 
 
 def situacao_visita(cat, cliente, vend, dias):
@@ -2569,6 +2571,17 @@ class TelaMenu(QtWidgets.QMainWindow):
 
     def _abrir_janela(self, modo, bruto=None, orc_numero=None, cliente=None, produto=None, varios=False):
         """Abre a tela de pedido/orçamento; opcionalmente já carregada (orçamento, cliente ou produto)."""
+        if TELA_NOVA and modo == 'pedido':
+            from .tela_nova import JanelaNova
+            j = JanelaNova(self.cat, self.regras, vendedor_padrao=self._vend(), perfil=self.perfil, menu=self)
+            if bruto:
+                j.carregar(bruto, orc_numero)
+            if cliente:
+                j.por_cliente(cliente)
+            if produto:
+                j.por_item(str(produto), 1)
+            self._janelas.append(j); j.show(); j.raise_()
+            return j
         j = Janela(self.cat, self.regras, vendedor_padrao=self._vend(), modo=modo, perfil=self.perfil, varios=varios)
         if bruto:
             j.carregar(bruto, orc_numero)
@@ -2586,6 +2599,8 @@ class TelaMenu(QtWidgets.QMainWindow):
     def _abrir_varios(self):
         """Vários pedidos: primeiro os clientes (vendedor e OC de cada), depois os itens."""
         j = self._abrir_janela('pedido', varios=True)
+        if TELA_NOVA:
+            return j._varios()
         if not j._escolher_varios():
             j.close()
 
@@ -2743,7 +2758,11 @@ def main():
     motivo = controle.estado(perfil.usuario)
     if motivo:
         aviso_bloqueio(motivo); return
-    m = TelaMenu(perfil, acessos); m.show()
+    if TELA_NOVA:
+        from .menu_novo import MenuNovo as Menu
+    else:
+        Menu = TelaMenu
+    m = Menu(perfil, acessos); m.show()
     _buscar_versao_2o_plano()
     if perfil and getattr(login, 'senha_padrao', False):
         QtCore.QTimer.singleShot(300, lambda: m._trocar_senha(convite=True))

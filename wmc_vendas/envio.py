@@ -222,6 +222,8 @@ class Enviador:
     # ------------------------------------------------------------ envio
     def enviar(self, p):
         """Envia um pedido montado. Devolve {'id', 'nropedido', 'vendedor'}; levanta ErroEnvio."""
+        if os.environ.get('WMC_TELA_TESTE') == '1':
+            raise ErroEnvio('Versão de teste: nada é enviado ao WMC.')
         if p.get('erros'):
             raise ErroEnvio('Pedido com erro na conferência: ' + '; '.join(p['erros']))
         if not p.get('itens'):

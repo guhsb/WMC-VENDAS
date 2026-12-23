@@ -18,3 +18,6 @@ wmc_vendas/_segredos.py
 # instalador (o .exe leva o token: NUNCA no repositório público)
 instalar/
 *.exe
+
+# atalho de teste, so deste PC
+*(teste).bat
